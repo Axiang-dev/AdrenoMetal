@@ -1,0 +1,666 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 1b12ab3..b19b935 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -640,6 +640,15 @@ impl Buffer {
+         }
+     }
+ 
++    /// Raw `VkDeviceMemory` handle when this buffer lies in an imported `HostMemory` block, else `0`.
++    pub fn host_import_memory_raw(&self) -> u64 {
++        self.inner
++            .block
++            .memory
++            .host_import_memory()
++            .map_or(0, |(mem, _, _)| ash::vk::Handle::as_raw(mem))
++    }
++
+     /// No Metal counterpart: the block the buffer is in.
+     pub fn block(&self) -> BlockId {
+         self.inner.block.memory.id
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2c7af91..e7fe53b 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -180,6 +180,8 @@ struct CbState {
+     stamps: Option<Pair>,
+     /// M4.6 `METAL2VULKAN_CPU_PROF=1` finalized per-CB CPU recording & submit profile.
+     cpu_prof: Option<[u64; 24]>,
++    /// True if any segment's OBS-3 manifest was incomplete or exceeded Turnip's 40-entry limit.
++    manifest_incomplete: bool,
+ }
+ 
+ impl CbState {
+@@ -480,6 +482,7 @@ impl CommandBuffer {
+                     encoding: false,
+                     stamps: None,
+                     cpu_prof: None,
++                    manifest_incomplete: false,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -755,6 +758,21 @@ impl CommandBuffer {
+             presents,
+             ..
+         } = building;
++        let mut manifest_incomplete = false;
++        let mut total_manifest_entries: usize = 0;
++        for seg in &gpu.segments {
++            if !seg.manifest.complete {
++                manifest_incomplete = true;
++                break;
++            }
++            total_manifest_entries =
++                total_manifest_entries.saturating_add(seg.manifest.entries.len());
++            if total_manifest_entries > 40 {
++                manifest_incomplete = true;
++                break;
++            }
++        }
++        state.manifest_incomplete = manifest_incomplete;
+         state.times.kernel_start = times::host_time();
+         state.stamps = stamps;
+         state.cpu_prof = cpu_prof_words;
+@@ -903,6 +921,12 @@ impl CommandBuffer {
+         self.state().error
+     }
+ 
++    /// Whether the committed command buffer's OBS-3 access manifest was incomplete or exceeded
++    /// Turnip's 40-entry `mSubmitManifest` capacity (meaning `IOSurfaceLock` cannot rely on it).
++    pub fn manifest_incomplete(&self) -> bool {
++        self.state().manifest_incomplete
++    }
++
+     /// M4.6 `METAL2VULKAN_CPU_PROF=1`: finalized 24-word exclusive CPU profile for this command buffer.
+     pub fn cpu_prof_snapshot(&self) -> Option<[u64; 24]> {
+         self.state().cpu_prof
+@@ -1654,6 +1678,21 @@ impl Building {
+         }
+     }
+ 
++    /// Records a cache-invalidate-only (`ACCESS_WRITE` = 2) manifest entry for an attachment whose
++    /// contents are neither loaded nor stored (`Clear/DontCare` + `StoreAction::DontCare`), so
++    /// `scopedClean` still invalidates stale CPU lines without claiming `isLastWriter(3)`.
++    #[inline(always)]
++    pub(crate) fn record_manifest_texture_invalidate_only(&mut self, texture: &TextureInner) {
++        let Some(range) = texture.host_import_range() else {
++            return;
++        };
++        let counters = &self.device.core().counters;
++        if !counters.darwin_submit_manifest_enabled() && !counters.phase1 {
++            return;
++        }
++        self.last().manifest.record_invalidate_only(Some(range));
++    }
++
+     pub(crate) fn mark_manifest_incomplete(&mut self, reason: u32) {
+         self.last().manifest.mark_incomplete(reason);
+     }
+diff --git a/crates/metal2vulkan-runtime/src/obs3.rs b/crates/metal2vulkan-runtime/src/obs3.rs
+index 56a496f..eedca88 100644
+--- a/crates/metal2vulkan-runtime/src/obs3.rs
++++ b/crates/metal2vulkan-runtime/src/obs3.rs
+@@ -267,13 +267,26 @@ impl AccessManifest {
+             bits |= ACCESS_READ;
+         }
+         if access.writes() {
+-            bits |= ACCESS_WRITE;
++            // Opd2515AgxSurface::isLastWriter requires both bits (kAccessReadWrite == 3) for
++            // definite GPU writes; scopedClean treats 2 and 3 identically (invalidatesCpuLines).
++            bits |= ACCESS_READ | ACCESS_WRITE;
+         }
+         self.record(memory, start, end, mem_len, bits);
+     }
+ 
++    pub(crate) fn record_invalidate_only(&mut self, range: Option<ImportedRange>) {
++        let Some((memory, start, end, mem_len)) = range else {
++            return;
++        };
++        self.record(memory, start, end, mem_len, ACCESS_WRITE);
++    }
++
+     pub(crate) fn record_over_copies(&mut self, copies: &[OverCopy], into: bool) {
+-        let access = if into { ACCESS_READ } else { ACCESS_WRITE };
++        let access = if into {
++            ACCESS_READ
++        } else {
++            ACCESS_READ | ACCESS_WRITE
++        };
+         for copy in copies {
+             if let Some((memory, start, end, mem_len)) = copy.host_import {
+                 self.record(memory, start, end, mem_len, access);
+@@ -1152,4 +1165,30 @@ mod tests {
+         assert_eq!(snap[1][13], 1);
+         assert_eq!(snap[1][17], 1);
+     }
++
++    #[test]
++    fn write_access_maps_to_read_write_and_invalidate_only_stays_write() {
++        let mut m = AccessManifest::default();
++        let mem_write = vk::DeviceMemory::from_raw(0x1001);
++        let mem_inv = vk::DeviceMemory::from_raw(0x1002);
++        let mem_read = vk::DeviceMemory::from_raw(0x1003);
++        let mem_rw = vk::DeviceMemory::from_raw(0x1004);
++
++        m.record_range(Some((mem_write, 0, 4096, 4096)), Access::Write);
++        m.record_invalidate_only(Some((mem_inv, 0, 4096, 4096)));
++        m.record_range(Some((mem_read, 0, 4096, 4096)), Access::Read);
++        m.record_range(Some((mem_rw, 0, 4096, 4096)), Access::ReadWrite);
++
++        let by_mem = |mem: vk::DeviceMemory| {
++            m.entries
++                .iter()
++                .find(|e| e.memory == mem)
++                .map(|e| e.access)
++                .expect("manifest entry present")
++        };
++        assert_eq!(by_mem(mem_write), ACCESS_READ | ACCESS_WRITE); // 3 = kAccessReadWrite
++        assert_eq!(by_mem(mem_inv), ACCESS_WRITE); // 2 = cache-invalidate only
++        assert_eq!(by_mem(mem_read), ACCESS_READ); // 1 = read only
++        assert_eq!(by_mem(mem_rw), ACCESS_READ | ACCESS_WRITE); // 3 = kAccessReadWrite
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 6c196a4..29063f8 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1674,13 +1674,16 @@ fn begin_inner(
+             for t in pass.targets() {
+                 let reads = matches!(t.metal_load, crate::LoadAction::Load);
+                 let writes = !matches!(t.metal_store, crate::StoreAction::DontCare);
+-                let access = match (reads, writes) {
+-                    (true, true) => Access::ReadWrite,
+-                    (true, false) => Access::Read,
+-                    (false, true) => Access::Write,
+-                    (false, false) => Access::Write,
+-                };
+-                building.record_manifest_texture(TextureObject::object(&t.texture), access);
++                match (reads, writes) {
++                    (true, true) => building
++                        .record_manifest_texture(TextureObject::object(&t.texture), Access::ReadWrite),
++                    (true, false) => building
++                        .record_manifest_texture(TextureObject::object(&t.texture), Access::Read),
++                    (false, true) => building
++                        .record_manifest_texture(TextureObject::object(&t.texture), Access::Write),
++                    (false, false) => building
++                        .record_manifest_texture_invalidate_only(TextureObject::object(&t.texture)),
++                }
+             }
+             let saved_barriers = if pass.targets().any(|t| t.moves()) { 2 } else { 1 };
+             core.counters.note_pf_fused_pair(
+@@ -1738,13 +1741,16 @@ fn begin_inner(
+     for t in pass.targets() {
+         let reads = matches!(t.metal_load, crate::LoadAction::Load);
+         let writes = !matches!(t.metal_store, crate::StoreAction::DontCare);
+-        let access = match (reads, writes) {
+-            (true, true) => Access::ReadWrite,
+-            (true, false) => Access::Read,
+-            (false, true) => Access::Write,
+-            (false, false) => Access::Write,
+-        };
+-        building.record_manifest_texture(TextureObject::object(&t.texture), access);
++        match (reads, writes) {
++            (true, true) => building
++                .record_manifest_texture(TextureObject::object(&t.texture), Access::ReadWrite),
++            (true, false) => building
++                .record_manifest_texture(TextureObject::object(&t.texture), Access::Read),
++            (false, true) => building
++                .record_manifest_texture(TextureObject::object(&t.texture), Access::Write),
++            (false, false) => building
++                .record_manifest_texture_invalidate_only(TextureObject::object(&t.texture)),
++        }
+     }
+     if pass.resolving {
+         for r in pass.resolves() {
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 2abb56b..5de5c09 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -576,6 +576,9 @@ pub(crate) struct Info<'a> {
+     pub(crate) im_upload_bytes: u64,
+ }
+ 
++/// Maximum OBS-3 manifest entries Turnip accepts per merged `vkQueueSubmit2` submission.
++pub(crate) const MAX_MANIFEST_ENTRIES_PER_SUBMIT: usize = 40;
++
+ /// The submit infos of a submission's segments, in order: a segment that waits on nothing joins
+ /// the info before it where that one signals nothing, so only a signal, or the wait for a sparse
+ /// bind, starts a new one. The GPU runs the command buffers of one info in order, as it runs those of consecutive
+@@ -585,7 +588,16 @@ pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
+     let mut infos: Vec<Info<'_>> = Vec::with_capacity(1);
+     for staged in segments {
+         match infos.last_mut() {
+-            Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
++            Some(last)
++                if staged.waits.is_empty()
++                    && last.signals.is_empty()
++                    && last
++                        .manifest
++                        .entries
++                        .len()
++                        .saturating_add(staged.manifest.entries.len())
++                        <= MAX_MANIFEST_ENTRIES_PER_SUBMIT =>
++            {
+                 last.commands.extend(staged.command);
+                 last.signals = &staged.signals;
+                 last.manifest.merge(&staged.manifest);
+@@ -603,6 +615,32 @@ pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
+     infos
+ }
+ 
++/// Splits `merged` into consecutive `vkQueueSubmit2` call batches so that Mesa's
++/// `vk_queue_submits_merge` (which merges adjacent `VkSubmitInfo2` entries within one
++/// `vkQueueSubmit2` call whenever `first.signals` is empty — even when `second.waits` is
++/// non-empty) can never combine manifests beyond `MAX_MANIFEST_ENTRIES_PER_SUBMIT` and
++/// silently truncate later entries (e.g. a presentation CB's IOSurface write).
++pub(crate) fn submit_batches<'a, 'b>(merged: &'b [Info<'a>]) -> Vec<&'b [Info<'a>]> {
++    if merged.is_empty() {
++        return Vec::new();
++    }
++    let mut batches: Vec<&'b [Info<'a>]> = Vec::with_capacity(1);
++    let mut start = 0usize;
++    let mut batch_entries = 0usize;
++    for (idx, info) in merged.iter().enumerate() {
++        let n = info.manifest.entries.len();
++        if idx > start && batch_entries.saturating_add(n) > MAX_MANIFEST_ENTRIES_PER_SUBMIT {
++            batches.push(&merged[start..idx]);
++            start = idx;
++            batch_entries = n;
++        } else {
++            batch_entries = batch_entries.saturating_add(n);
++        }
++    }
++    batches.push(&merged[start..]);
++    batches
++}
++
+ /// A command buffer of a submission: with an error where it ended before it was submitted.
+ pub(crate) type Finished = (Arc<CbInner>, Pending, Option<CommandBufferError>);
+ 
+@@ -2795,104 +2833,116 @@ fn submit(core: &Core, value: u64, uploads: Vec<Upload>, batch: Batch) {
+                 }
+             }
+             let send_manifest = core.counters.darwin_submit_manifest_enabled();
+-            let manifest_entries: Vec<Vec<crate::obs3::VkDarwinSubmitAccessEntryUNIXNU>> =
+-                if send_manifest {
+-                    merged
+-                        .iter()
+-                        .map(|info| info.manifest.to_vk_entries(&core.obs3_cpu_tags))
+-                        .collect()
+-                } else {
+-                    Vec::new()
+-                };
+-            let manifest_structs: Vec<crate::obs3::VkDarwinSubmitAccessManifestUNIXNU> =
+-                if send_manifest {
+-                    merged
+-                        .iter()
+-                        .zip(&manifest_entries)
+-                        .map(|(info, entries)| crate::obs3::VkDarwinSubmitAccessManifestUNIXNU {
+-                            s_type: crate::obs3::VK_STRUCTURE_TYPE_DARWIN_SUBMIT_ACCESS_MANIFEST_UNIXNU,
+-                            p_next: std::ptr::null(),
+-                            complete: u32::from(info.manifest.complete),
+-                            incomplete_flags: info.manifest.reasons,
+-                            entry_count: entries.len() as u32,
+-                            reserved: crate::obs3::MANIFEST_FLAG_HAS_CPU_TAGS,
+-                            manifest_seq: core.counters.next_manifest_seq(),
+-                            p_entries: if entries.is_empty() {
+-                                std::ptr::null()
+-                            } else {
+-                                entries.as_ptr()
+-                            },
+-                        })
+-                        .collect()
+-                } else {
+-                    Vec::new()
+-                };
+-            let infos: Vec<vk::SubmitInfo2<'_>> = merged
+-                .iter()
+-                .enumerate()
+-                .map(|(idx, info)| {
+-                    let mut si = vk::SubmitInfo2::default()
+-                        .wait_semaphore_infos(info.waits)
+-                        .command_buffer_infos(&info.commands)
+-                        .signal_semaphore_infos(info.signals);
++            let batches: Vec<&[Info<'_>]> = if send_manifest {
++                submit_batches(&merged)
++            } else if merged.is_empty() {
++                Vec::new()
++            } else {
++                vec![merged.as_slice()]
++            };
++            for batch_merged in batches {
++                let manifest_entries: Vec<Vec<crate::obs3::VkDarwinSubmitAccessEntryUNIXNU>> =
+                     if send_manifest {
+-                        si.p_next = (&manifest_structs[idx]
+-                            as *const crate::obs3::VkDarwinSubmitAccessManifestUNIXNU)
+-                            .cast();
++                        batch_merged
++                            .iter()
++                            .map(|info| info.manifest.to_vk_entries(&core.obs3_cpu_tags))
++                            .collect()
++                    } else {
++                        Vec::new()
++                    };
++                let manifest_structs: Vec<crate::obs3::VkDarwinSubmitAccessManifestUNIXNU> =
++                    if send_manifest {
++                        batch_merged
++                            .iter()
++                            .zip(&manifest_entries)
++                            .map(|(info, entries)| crate::obs3::VkDarwinSubmitAccessManifestUNIXNU {
++                                s_type: crate::obs3::VK_STRUCTURE_TYPE_DARWIN_SUBMIT_ACCESS_MANIFEST_UNIXNU,
++                                p_next: std::ptr::null(),
++                                complete: u32::from(info.manifest.complete),
++                                incomplete_flags: info.manifest.reasons,
++                                entry_count: entries.len() as u32,
++                                reserved: crate::obs3::MANIFEST_FLAG_HAS_CPU_TAGS,
++                                manifest_seq: core.counters.next_manifest_seq(),
++                                p_entries: if entries.is_empty() {
++                                    std::ptr::null()
++                                } else {
++                                    entries.as_ptr()
++                                },
++                            })
++                            .collect()
++                    } else {
++                        Vec::new()
++                    };
++                let infos: Vec<vk::SubmitInfo2<'_>> = batch_merged
++                    .iter()
++                    .enumerate()
++                    .map(|(idx, info)| {
++                        let mut si = vk::SubmitInfo2::default()
++                            .wait_semaphore_infos(info.waits)
++                            .command_buffer_infos(&info.commands)
++                            .signal_semaphore_infos(info.signals);
++                        if send_manifest {
++                            si.p_next = (&manifest_structs[idx]
++                                as *const crate::obs3::VkDarwinSubmitAccessManifestUNIXNU)
++                                .cast();
++                        }
++                        si
++                    })
++                    .collect();
++                // Counted before the call: the work can complete, and a thread waiting on it go on to
++                // read the metrics, before the call returns here.
++                core.counters.count(Metric::Submissions);
++                core.counters.submitted_infos(infos.len() as u64);
++                // Inside the driver from here until the call returns, for the block-maker thread's
++                // wait after its memory calls (`crate::submit_calls`). One made during a free is
++                // counted before the call too; one a free began beside, as it returns.
++                let call = core.submit_calls.enter();
++                if call.entered_in_free() {
++                    core.counters.count(Metric::SubmissionsDuringFrees);
++                }
++                let began = times::host_time();
++                let cpu_prof = core.counters.cpu_prof;
++                let cpu_began = if cpu_prof { crate::cpu_prof::thread_cpu_ns() } else { 0 };
++                let prof_seq = if core.counters.phase1 || cpu_prof {
++                    let seq = core.counters.next_submit_seq();
++                    if core.counters.phase1 {
++                        core.counters.call_turnip_submit_seq(seq);
+                     }
+-                    si
+-                })
+-                .collect();
+-            // Counted before the call: the work can complete, and a thread waiting on it go on to
+-            // read the metrics, before the call returns here.
+-            core.counters.count(Metric::Submissions);
+-            core.counters.submitted_infos(infos.len() as u64);
+-            // Inside the driver from here until the call returns, for the block-maker thread's
+-            // wait after its memory calls (`crate::submit_calls`). One made during a free is
+-            // counted before the call too; one a free began beside, as it returns.
+-            let call = core.submit_calls.enter();
+-            if call.entered_in_free() {
+-                core.counters.count(Metric::SubmissionsDuringFrees);
+-            }
+-            let began = times::host_time();
+-            let cpu_prof = core.counters.cpu_prof;
+-            let cpu_began = if cpu_prof { crate::cpu_prof::thread_cpu_ns() } else { 0 };
+-            let prof_seq = if core.counters.phase1 || cpu_prof {
+-                let seq = core.counters.next_submit_seq();
++                    seq
++                } else {
++                    0
++                };
++                // SAFETY: every command buffer is executable and in no other pending submission;
++                // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
++                // raises its semaphore;
++                // the queue is held.
++                ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
++                    .map_err(DeviceLoss::of("vkQueueSubmit2"));
+                 if core.counters.phase1 {
+-                    core.counters.call_turnip_submit_seq(seq);
++                    core.counters.call_turnip_submit_seq(0);
+                 }
+-                seq
+-            } else {
+-                0
+-            };
+-            // SAFETY: every command buffer is executable and in no other pending submission;
+-            // the one wait, a sparse bind's, is on a signal submitted earlier, and every signal
+-            // raises its semaphore;
+-            // the queue is held.
+-            ok = unsafe { device.queue_submit2(*queue, &infos, vk::Fence::null()) }
+-                .map_err(DeviceLoss::of("vkQueueSubmit2"));
+-            if core.counters.phase1 {
+-                core.counters.call_turnip_submit_seq(0);
+-            }
+-            let nanos = times::host_time().saturating_sub(began);
+-            if cpu_prof {
+-                let submit_cpu = crate::cpu_prof::thread_cpu_ns().saturating_sub(cpu_began);
+-                let end_us = crate::cpu_prof::now_ns() / 1000;
+-                for (cb, _, err) in &finished {
+-                    if err.is_none() {
+-                        cb.note_cpu_prof_submit(prof_seq, nanos, end_us, submit_cpu);
++                let nanos = times::host_time().saturating_sub(began);
++                if cpu_prof {
++                    let submit_cpu = crate::cpu_prof::thread_cpu_ns().saturating_sub(cpu_began);
++                    let end_us = crate::cpu_prof::now_ns() / 1000;
++                    for (cb, _, err) in &finished {
++                        if err.is_none() {
++                            cb.note_cpu_prof_submit(prof_seq, nanos, end_us, submit_cpu);
++                        }
+                     }
+                 }
+-            }
+-            core.counters.submit_call(nanos);
+-            if call.met_free() {
+-                if !call.entered_in_free() {
+-                    core.counters.count(Metric::SubmissionsDuringFrees);
++                core.counters.submit_call(nanos);
++                if call.met_free() {
++                    if !call.entered_in_free() {
++                        core.counters.count(Metric::SubmissionsDuringFrees);
++                    }
++                    core.counters.submit_call_during_free(nanos);
++                }
++                drop(call);
++                if ok.is_err() {
++                    break;
+                 }
+-                core.counters.submit_call_during_free(nanos);
+             }
+-            drop(call);
+             if ok.is_err() {
+                 break;
+             }
+@@ -2966,3 +3016,179 @@ impl Upload {
+         read
+     }
+ }
++
++#[cfg(test)]
++mod m34_manifest_split_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    fn make_staged(n_entries: usize, base_raw: u64) -> Staged {
++        let mut manifest = crate::obs3::AccessManifest::default();
++        for i in 0..n_entries {
++            manifest.record(
++                vk::DeviceMemory::from_raw(base_raw + i as u64),
++                0,
++                4096,
++                4096,
++                crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE,
++            );
++        }
++        Staged {
++            waits: Vec::new(),
++            command: Some(
++                vk::CommandBufferSubmitInfo::default()
++                    .command_buffer(vk::CommandBuffer::from_raw(base_raw)),
++            ),
++            signals: Vec::new(),
++            manifest,
++            im_upload_bytes: 0,
++        }
++    }
++
++    /// Mirrors Mesa `vk_common_QueueSubmit2` + `vk_queue_submits_merge` (src/vulkan/runtime/vk_queue.c)
++    /// and Turnip's 40-entry `mSubmitManifest` truncation within a single `vkQueueSubmit2` call.
++    fn simulate_mesa_queue_submit2(batch: &[Info<'_>]) -> Vec<(bool, Vec<(u64, u32)>)> {
++        struct Pending {
++            has_signals: bool,
++            complete: bool,
++            entries: Vec<(u64, u32)>,
++        }
++        let mut out: Vec<(bool, Vec<(u64, u32)>)> = Vec::new();
++        let mut last: Option<Pending> = None;
++
++        for info in batch {
++            let cur_entries: Vec<(u64, u32)> = info
++                .manifest
++                .entries
++                .iter()
++                .map(|e| (e.memory.as_raw(), e.access))
++                .collect();
++            let cur_complete = info.manifest.complete;
++            let cur_has_work_or_waits = !info.commands.is_empty() || !info.waits.is_empty();
++
++            if let Some(mut prev) = last.take() {
++                // vk_queue_submits_merge only refuses when first->signal_count > 0 && second has work/waits.
++                let can_merge = !(prev.has_signals && cur_has_work_or_waits);
++                if can_merge {
++                    prev.complete = prev.complete && cur_complete;
++                    for (mem, acc) in cur_entries {
++                        if let Some(existing) = prev.entries.iter_mut().find(|(m, _)| *m == mem) {
++                            existing.1 |= acc;
++                        } else if prev.entries.len() < MAX_MANIFEST_ENTRIES_PER_SUBMIT {
++                            prev.entries.push((mem, acc));
++                        } else {
++                            // Turnip truncates past 40 entries and clears `complete`.
++                            prev.complete = false;
++                        }
++                    }
++                    prev.has_signals = prev.has_signals || !info.signals.is_empty();
++                    last = Some(prev);
++                    continue;
++                } else {
++                    out.push((prev.complete, prev.entries));
++                }
++            }
++
++            let mut truncated = Vec::new();
++            let mut complete = cur_complete;
++            for (mem, acc) in cur_entries {
++                if truncated.len() < MAX_MANIFEST_ENTRIES_PER_SUBMIT {
++                    truncated.push((mem, acc));
++                } else {
++                    complete = false;
++                }
++            }
++            last = Some(Pending {
++                has_signals: !info.signals.is_empty(),
++                complete,
++                entries: truncated,
++            });
++        }
++        if let Some(prev) = last {
++            out.push((prev.complete, prev.entries));
++        }
++        out
++    }
++
++    #[test]
++    fn submit_batches_prevents_mesa_remerge_truncation_at_41_entries() {
++        let exact_40 = [make_staged(20, 0x1000), make_staged(20, 0x2000)];
++        let merged_40 = infos(&exact_40);
++        assert_eq!(merged_40.len(), 1);
++        let batches_40 = submit_batches(&merged_40);
++        assert_eq!(batches_40.len(), 1);
++        let kernel_40 = simulate_mesa_queue_submit2(batches_40[0]);
++        assert_eq!(kernel_40.len(), 1);
++        assert!(kernel_40[0].0);
++        assert_eq!(kernel_40[0].1.len(), 40);
++
++        // 20 + 21 = 41 entries: passing `infos(&over_40)` in ONE vkQueueSubmit2 call lets
++        // Mesa merge them back and silently drop the 41st write (0x2014).
++        let over_40 = [make_staged(20, 0x1000), make_staged(21, 0x2000)];
++        let split = infos(&over_40);
++        assert_eq!(split.len(), 2);
++        let buggy_single_call = simulate_mesa_queue_submit2(&split);
++        assert_eq!(buggy_single_call.len(), 1);
++        assert!(!buggy_single_call[0].0);
++        assert!(
++            !buggy_single_call[0].1.iter().any(|&(m, _)| m == 0x2014),
++            "single vkQueueSubmit2 should reproduce Mesa re-merge dropping entry #41"
++        );
++
++        // `submit_batches` emits two separate vkQueueSubmit2 calls so entry #41 reaches kernel intact.
++        let batches = submit_batches(&split);
++        assert_eq!(batches.len(), 2);
++        let mut kernel_submits = Vec::new();
++        for batch in batches {
++            kernel_submits.extend(simulate_mesa_queue_submit2(batch));
++        }
++        assert_eq!(kernel_submits.len(), 2);
++        assert!(kernel_submits[0].0 && kernel_submits[0].1.len() == 20);
++        assert!(kernel_submits[1].0 && kernel_submits[1].1.len() == 21);
++        assert!(
++            kernel_submits[1]
++                .1
++                .iter()
++                .any(|&(m, acc)| m == 0x2014 && acc == (crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE)),
++            "41st write entry must reach kernel submission with ReadWrite access"
++        );
++    }
++
++    #[test]
++    fn submit_batches_splits_across_wait_and_isolates_oversized_segment() {
++        // Case A: first has no signals (25 entries), second has a wait (25 entries).
++        // Mesa `vk_queue_submits_merge` merges across waits when first has no signals.
++        let s0 = make_staged(25, 0x3000);
++        let mut s1 = make_staged(25, 0x4000);
++        s1.waits.push(
++            vk::SemaphoreSubmitInfo::default()
++                .semaphore(vk::Semaphore::from_raw(0x99))
++                .value(1),
++        );
++        let segs = [s0, s1];
++        let merged = infos(&segs);
++        assert_eq!(merged.len(), 2);
++        let batches = submit_batches(&merged);
++        assert_eq!(batches.len(), 2);
++        let mut kernel_submits = Vec::new();
++        for batch in batches {
++            kernel_submits.extend(simulate_mesa_queue_submit2(batch));
++        }
++        assert_eq!(kernel_submits.len(), 2);
++        assert!(kernel_submits[0].0 && kernel_submits[0].1.len() == 25);
++        assert!(kernel_submits[1].0 && kernel_submits[1].1.len() == 25);
++        assert!(kernel_submits[1].1.iter().any(|&(m, _)| m == 0x4018));
++
++        // Case B: single oversized 45-entry held CB followed by 5-entry presentation CB.
++        // The 5-entry presentation CB must be isolated in its own vkQueueSubmit2 call.
++        let iso = [make_staged(45, 0x5000), make_staged(5, 0x6000)];
++        let iso_merged = infos(&iso);
++        let iso_batches = submit_batches(&iso_merged);
++        assert_eq!(iso_batches.len(), 2);
++        let k0 = simulate_mesa_queue_submit2(iso_batches[0]);
++        let k1 = simulate_mesa_queue_submit2(iso_batches[1]);
++        assert!(!k0[0].0 && k0[0].1.len() == 40);
++        assert!(k1[0].0 && k1[0].1.len() == 5);
++        assert!(k1[0].1.iter().any(|&(m, _)| m == 0x6004));
++    }
++}

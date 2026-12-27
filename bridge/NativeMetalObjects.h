@@ -207,6 +207,7 @@ NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
 NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
 typedef uint32_t (*NmbSurfaceSeedFn)(const void *context);
 bool nmb_buffer_set_surface_seed_source(NmbBuffer *, NmbSurfaceSeedFn surface_seed, const void *surface_context);
+uint64_t nmb_buffer_host_import_memory(const NmbBuffer *);
 // A texture over a surface with planes; a two-plane surface gives its OSType, the asked plane, its size, plane 1's offset and rows,
 // its YCbCr matrix (0 = BT.601/default, 1 = BT.709, 2 = BT.2020), and an optional IOSurface seed reader.
 NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset,
@@ -399,6 +400,7 @@ bool nmb_command_buffer_enqueue(NmbCommandBuffer *);
 bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *);
 /* Wait for scheduling and scheduled handlers only; false on a refused wait. */
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *);
+bool nmb_command_buffer_manifest_incomplete(const NmbCommandBuffer *);
 /* 0 completed in time, 1 timed out (timeout_ms 0 waits without a bound). */
 int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t timeout_ms);
 /* Metal's MTLCommandBufferStatus (0 not enqueued .. 4 completed, 5 error). */
