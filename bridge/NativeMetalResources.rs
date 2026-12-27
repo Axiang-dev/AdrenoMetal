@@ -376,6 +376,11 @@ impl Buffer {
         unsafe { self.raw.set_surface_seed_source(seed_fn, context) }
     }
 
+    /// Raw `VkDeviceMemory` handle if this buffer lies in an imported `HostMemory` block, else `0`.
+    pub fn host_import_memory_raw(&self) -> u64 {
+        self.raw.host_import_memory_raw()
+    }
+
     pub fn resource_options(&self) -> ResourceOptions {
         self.options
     }

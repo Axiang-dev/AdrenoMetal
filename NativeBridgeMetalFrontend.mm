@@ -1408,6 +1408,8 @@ static void waitForResource(id resource);
 @property(nonatomic) NSUInteger heapOffset;
 // A surface import's own surface object, which the runtime buffer retains until it is freed (surfaceBuffer); nullptr otherwise.
 @property(nonatomic) IOSurfaceRef importedSurface;
+// True iff this imported IOSurface BO was registered with the kernel via "IOSurfID" metadata before first use.
+@property(nonatomic) BOOL surfaceIdRegistered;
 @end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
@@ -1417,6 +1419,7 @@ static void waitForResource(id resource);
 @property(nonatomic,strong) NBBuffer *buffer;
 @property(nonatomic) IOSurfaceRef surface;
 @property(nonatomic) NSUInteger surfacePlane;
+@property(nonatomic) BOOL surfaceIdRegistered;
 @property(nonatomic) NSUInteger offset,rowBytes;
 @property(nonatomic,strong) id<MTLTexture> parent;
 @property(nonatomic) NSUInteger parentRelativeLevel,parentRelativeSlice;
@@ -1501,8 +1504,15 @@ struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;uint64_t idleSinceUs;};
 // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
 static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
 static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
-// T-3.1 bounded grace-period cache + E2 observation counters (under gSurfaceImportLock for ring).
-static constexpr size_t kHeldImportPendingCap=32;
+// T-3.1 + M3-4B bounded grace-period cache + E2 observation counters (under gSurfaceImportLock for ring).
+static constexpr size_t kHeldImportPendingCap=96;
+static constexpr uint64_t kHeldImportPendingBytesCap=128ULL*1024ULL*1024ULL;
+static std::atomic<bool> gKernelSurfaceLockWaits{false};
+static std::atomic<uint32_t (*)(uint64_t,uint32_t)> gTurnipSetSurfaceId{nullptr};
+extern "C" void native_bridge_metal_set_surface_lock_waits_for_test(bool on,uint32_t (*setSurfaceId)(uint64_t,uint32_t)) {
+ gTurnipSetSurfaceId.store(setSurfaceId,std::memory_order_release);
+ gKernelSurfaceLockWaits.store(on && setSurfaceId!=nullptr,std::memory_order_release);
+}
 struct EvictedSurfaceId {uint64_t identity,address,bytes,evictedUs,seq;};
 static constexpr uint32_t kEvictedRingSize=128;
 static EvictedSurfaceId gEvictedRing[kEvictedRingSize];
@@ -1554,11 +1564,12 @@ static void armImportGraceTimer(uint64_t graceUs) {
  });
 }
 // Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains
-// (immediately when `all` or grace==0, or after bounded grace TTL / >32 pending cap).
+// (immediately when `all` or grace==0, or after bounded grace TTL / >96 pending / >128 MiB pending caps).
 static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
  const uint64_t graceUs=all?0:holdGraceUs();
  const uint64_t now=all?0:nowUs();
  size_t pending=0;
+ uint64_t pendingBytes=0;
  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
   const bool solo=all || CFGetRetainCount(it->second.surface)<=1;
   if(!solo) {
@@ -1586,11 +1597,12 @@ static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
    gone.push_back(it->second.buffer);it=gHeldImports.erase(it);
   } else {
    ++pending;
+   pendingBytes+=std::get<2>(it->first);
    ++it;
   }
  }
- // Enforce hard pending-release cap <= 32: evict oldest idle entries immediately.
- while(!all && pending>kHeldImportPendingCap) {
+ // Enforce hard pending-release caps (<= 96 entries and <= 128 MiB): evict oldest idle entries immediately.
+ while(!all && (pending>kHeldImportPendingCap || pendingBytes>kHeldImportPendingBytesCap)) {
   auto oldest=gHeldImports.end();
   for(auto it=gHeldImports.begin();it!=gHeldImports.end();++it) {
    if(it->second.idleSinceUs && (oldest==gHeldImports.end() || it->second.idleSinceUs<oldest->second.idleSinceUs))
@@ -1605,9 +1617,11 @@ static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
     gSurfaceIdEvicted.fetch_add(1,std::memory_order_relaxed);
    }
   }
+  const uint64_t evictedBytes=std::get<2>(oldest->first);
   gone.push_back(oldest->second.buffer);
   gHeldImports.erase(oldest);
   --pending;
+  pendingBytes=pendingBytes>evictedBytes?pendingBytes-evictedBytes:0;
  }
  return !all && graceUs>0 && pending>0;
 }
@@ -1753,6 +1767,15 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
   // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
   // strictly after m2v unregisters the VkDeviceMemory in free_own().
   nmb_buffer_set_surface_seed_source(handle,surfaceSeed,(const void *)surface);
+  // M3-4A: register "IOSurfID" metadata with the kernel strictly before any submission can reference
+  // this imported BO so kernel IOSurfaceLock waits on the last-writer GPU fence (Opd2515AgxSurface.h).
+  bool surfaceIdReg=false;
+  if(value.identity!=0) {
+   if(auto setIdFn=gTurnipSetSurfaceId.load(std::memory_order_acquire)) {
+    const uint64_t rawMem=nmb_buffer_host_import_memory(handle);
+    if(rawMem!=0 && setIdFn(rawMem,(uint32_t)value.identity)!=0) surfaceIdReg=true;
+   }
+  }
   gSurfaceImportsMade++;gSurfaceImportMisses.fetch_add(1,std::memory_order_relaxed);
   if(value.identity && surfStatsEnabled()) {
    gLastMissIds[gLastMissIdx++ & 3]=value.identity;
@@ -1777,6 +1800,7 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
    }
   }
   buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importedSurface=surface;
+  buffer.surfaceIdRegistered=surfaceIdReg?YES:NO;
   if(key) {
    // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
    if(gSurfaceImports.count>=gSurfaceImportsPruned) {
@@ -1919,13 +1943,25 @@ static bool honestSamplesEnabled() {
  }();
  return enabled;
 }
-static bool waitSchedSurfaceEnabled() {
- static const bool enabled=[] {
-  const char *value=getenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
-  return !value || strcmp(value,"0")!=0;
- }();
- return enabled;
+static std::atomic<int> gWaitSchedSurfaceModeOverride{-1};
+extern "C" void native_bridge_metal_set_wait_sched_surface_mode_for_test(int mode) {
+ gWaitSchedSurfaceModeOverride.store(mode,std::memory_order_release);
 }
+// 0 = disabled, 1 = default (skip non-WS sync wait when kernel SurfaceLockWaits covers this CB),
+// 2 = force legacy synchronous waitUntilCompleted on non-WS IOSurface-writing CBs.
+static int waitSchedSurfaceMode() {
+ int ov=gWaitSchedSurfaceModeOverride.load(std::memory_order_acquire);
+ if(__builtin_expect(ov>=0,0)) return ov;
+ static const int mode=[] {
+  const char *value=getenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
+  if(!value || !value[0])return 1;
+  if(strcmp(value,"0")==0)return 0;
+  if(strcmp(value,"2")==0)return 2;
+  return 1;
+ }();
+ return mode;
+}
+static bool waitSchedSurfaceEnabled() {return waitSchedSurfaceMode()!=0;}
 static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
 }
@@ -1999,7 +2035,7 @@ NB_RESOURCE_SPI
  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
+ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.surfaceIdRegistered=_surfaceIdRegistered;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
@@ -2827,6 +2863,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @property(atomic,copy) NSString *encodeFailure;
 @property(atomic) BOOL committed,failedLocally;
 @property(nonatomic) BOOL nativePresentation;
+@property(nonatomic) BOOL writtenSurfaceNeedsSyncWait;
 @property(atomic) BOOL submitted;   // the runtime has been given the commit (the encoding thread's half of it, -submit)
 @property(nonatomic) uint64_t committedUs;
 @property(nonatomic) uint32_t commitIndex;
@@ -3806,6 +3843,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages {
  if(self.commandBuffer.committed){[self.commandBuffer refuse:@"heap declaration after commit"];return;}
  if(![(id)heap isKindOfClass:[NBHeap class]]){[self.commandBuffer refuse:@"foreign or nil heap"];return;}
+ self.commandBuffer.writtenSurfaceNeedsSyncWait=YES;
  [self.commandBuffer own:heap];
  ENCODE([self check:nmb_encoder_use_heap(self.handle,self.commandBuffer.handle,[(NBHeap *)heap handle],stages) what:"useHeap"]);
 }
@@ -5004,6 +5042,11 @@ struct SignaledSharedEvent {
  IOSurfaceRef surf=texture.surface;
  if(!surf)return;
  self.nativePresentation=YES;
+ // Multi-plane YCbCr requires immediate seed bump after GPU completion before waitUntilScheduled
+ // returns (NativeMetalYCbCr refresh coherence). Unregistered BOs (e.g. id==0 or SetMetadata failure)
+ // cannot rely on kernel IOSurfaceLock synchronization and must conservatively sync.
+ if(IOSurfaceGetPlaneCount(surf)>=2 || !texture.surfaceIdRegistered)
+  self.writtenSurfaceNeedsSyncWait=YES;
  if(!bumpSeed)return;
  std::lock_guard<std::mutex> lock(_writtenSurfaceLock);
  for(IOSurfaceRef existing : _writtenSurfaces)if(existing==surf)return;
@@ -5746,14 +5789,24 @@ static char kUserDictionaryKey;
  }
  const uint32_t cpuStart=threadCpuUs();
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
- if(!self.failedLocally && waitSchedSurfaceEnabled() && !isRenderServer() && self.nativePresentation) {
-  // Non-WS command buffer wrote an IOSurface (e.g. CAMetalLayer presentsWithTransaction=YES).
-  // Wait for GPU completion directly via nmb_command_buffer_wait() so WindowServer (ring=0)
-  // cannot sample an in-flight ring=1 IOSurface, without blocking on _handlers.
-  if(nmb_command_buffer_wait(_handle,0)!=0)
-   NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
-  else
-   [self bumpWrittenSurfaceSeeds:YES];
+ const int wsMode=waitSchedSurfaceMode();
+ if(!self.failedLocally && wsMode!=0 && !isRenderServer() && self.nativePresentation) {
+  // When kernel kAGXParamsSurfaceLockWaits is active and all written surfaces on this CB are
+  // single-plane, registered via "IOSurfID", and covered by a complete OBS-3 manifest, the single
+  // hardware FIFO ring orders GPU->GPU accesses and kernel IOSurfaceLock orders GPU->CPU reads
+  // without stalling waitUntilScheduled on GPU completion. Multi-plane YCbCr, unregistered
+  // surfaces, heaps, incomplete manifests, or m2v-wait-sched-surface=2 conservatively sync.
+  const bool kernelHandlesCpuLock=
+   (wsMode==1) &&
+   gKernelSurfaceLockWaits.load(std::memory_order_acquire) &&
+   !self.writtenSurfaceNeedsSyncWait &&
+   !nmb_command_buffer_manifest_incomplete(_handle);
+  if(!kernelHandlesCpuLock) {
+   if(nmb_command_buffer_wait(_handle,0)!=0)
+    NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
+   else
+    [self bumpWrittenSurfaceSeeds:YES];
+  }
  }
  {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
@@ -6795,7 +6848,7 @@ static void fillBaseLimits(id device);
   if(d.width==3048 && d.height==2032 && (d.pixelFormat==MTLPixelFormatBGRA8Unorm || d.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB))
    gFullScreenBgraStride.store(row,std::memory_order_relaxed);
  }
- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;
+ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;texture.surfaceIdRegistered=buffer.surfaceIdRegistered;
  {
   const uint32_t seed=IOSurfaceGetSeed(surface);
   texture.lastSurfaceSeed=seed;texture.hasSurfaceSeed=YES;
@@ -7485,6 +7538,12 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    if(setDontCare) nmb_device_set_turnip_store_dontcare_hook(gDevice,setDontCare);
    auto querySurfaceGen=(uint64_t (*)(uint64_t))dlsym(h,"tu_darwin_query_surface_gen");
    if(querySurfaceGen) nmb_device_set_turnip_surface_gen_hook(gDevice,querySurfaceGen);
+   auto supportsSurfaceLockWaits=(uint32_t (*)(void))dlsym(h,"tu_darwin_supports_surface_lock_waits");
+   auto setSurfaceId=(uint32_t (*)(uint64_t,uint32_t))dlsym(h,"tu_darwin_bo_set_surface_id");
+   gTurnipSetSurfaceId.store(setSurfaceId,std::memory_order_release);
+   gKernelSurfaceLockWaits.store(
+    supportsSurfaceLockWaits && supportsSurfaceLockWaits()!=0 && setSurfaceId!=nullptr,
+    std::memory_order_release);
    if(gPhase1) {
     auto setTag=(void (*)(const void *))dlsym(h,"tu_darwin_phase1_set_pass_tag");
     auto setSubmit=(void (*)(uint64_t))dlsym(h,"tu_darwin_phase1_set_submit_seq");

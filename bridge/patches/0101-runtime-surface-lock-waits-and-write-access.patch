@@ -1,0 +1,205 @@
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 1b12ab3..b19b935 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -640,6 +640,15 @@ impl Buffer {
+         }
+     }
+ 
++    /// Raw `VkDeviceMemory` handle when this buffer lies in an imported `HostMemory` block, else `0`.
++    pub fn host_import_memory_raw(&self) -> u64 {
++        self.inner
++            .block
++            .memory
++            .host_import_memory()
++            .map_or(0, |(mem, _, _)| ash::vk::Handle::as_raw(mem))
++    }
++
+     /// No Metal counterpart: the block the buffer is in.
+     pub fn block(&self) -> BlockId {
+         self.inner.block.memory.id
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2c7af91..e7fe53b 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -180,6 +180,8 @@ struct CbState {
+     stamps: Option<Pair>,
+     /// M4.6 `METAL2VULKAN_CPU_PROF=1` finalized per-CB CPU recording & submit profile.
+     cpu_prof: Option<[u64; 24]>,
++    /// True if any segment's OBS-3 manifest was incomplete or exceeded Turnip's 40-entry limit.
++    manifest_incomplete: bool,
+ }
+ 
+ impl CbState {
+@@ -480,6 +482,7 @@ impl CommandBuffer {
+                     encoding: false,
+                     stamps: None,
+                     cpu_prof: None,
++                    manifest_incomplete: false,
+                 }),
+                 changed: Condvar::new(),
+             }),
+@@ -755,6 +758,21 @@ impl CommandBuffer {
+             presents,
+             ..
+         } = building;
++        let mut manifest_incomplete = false;
++        let mut total_manifest_entries: usize = 0;
++        for seg in &gpu.segments {
++            if !seg.manifest.complete {
++                manifest_incomplete = true;
++                break;
++            }
++            total_manifest_entries =
++                total_manifest_entries.saturating_add(seg.manifest.entries.len());
++            if total_manifest_entries > 40 {
++                manifest_incomplete = true;
++                break;
++            }
++        }
++        state.manifest_incomplete = manifest_incomplete;
+         state.times.kernel_start = times::host_time();
+         state.stamps = stamps;
+         state.cpu_prof = cpu_prof_words;
+@@ -903,6 +921,12 @@ impl CommandBuffer {
+         self.state().error
+     }
+ 
++    /// Whether the committed command buffer's OBS-3 access manifest was incomplete or exceeded
++    /// Turnip's 40-entry `mSubmitManifest` capacity (meaning `IOSurfaceLock` cannot rely on it).
++    pub fn manifest_incomplete(&self) -> bool {
++        self.state().manifest_incomplete
++    }
++
+     /// M4.6 `METAL2VULKAN_CPU_PROF=1`: finalized 24-word exclusive CPU profile for this command buffer.
+     pub fn cpu_prof_snapshot(&self) -> Option<[u64; 24]> {
+         self.state().cpu_prof
+@@ -1654,6 +1678,21 @@ impl Building {
+         }
+     }
+ 
++    /// Records a cache-invalidate-only (`ACCESS_WRITE` = 2) manifest entry for an attachment whose
++    /// contents are neither loaded nor stored (`Clear/DontCare` + `StoreAction::DontCare`), so
++    /// `scopedClean` still invalidates stale CPU lines without claiming `isLastWriter(3)`.
++    #[inline(always)]
++    pub(crate) fn record_manifest_texture_invalidate_only(&mut self, texture: &TextureInner) {
++        let Some(range) = texture.host_import_range() else {
++            return;
++        };
++        let counters = &self.device.core().counters;
++        if !counters.darwin_submit_manifest_enabled() && !counters.phase1 {
++            return;
++        }
++        self.last().manifest.record_invalidate_only(Some(range));
++    }
++
+     pub(crate) fn mark_manifest_incomplete(&mut self, reason: u32) {
+         self.last().manifest.mark_incomplete(reason);
+     }
+diff --git a/crates/metal2vulkan-runtime/src/obs3.rs b/crates/metal2vulkan-runtime/src/obs3.rs
+index 56a496f..7512cad 100644
+--- a/crates/metal2vulkan-runtime/src/obs3.rs
++++ b/crates/metal2vulkan-runtime/src/obs3.rs
+@@ -267,13 +267,26 @@ impl AccessManifest {
+             bits |= ACCESS_READ;
+         }
+         if access.writes() {
+-            bits |= ACCESS_WRITE;
++            // Opd2515AgxSurface::isLastWriter requires both bits (kAccessReadWrite == 3) for
++            // definite GPU writes; scopedClean treats 2 and 3 identically (invalidatesCpuLines).
++            bits |= ACCESS_READ | ACCESS_WRITE;
+         }
+         self.record(memory, start, end, mem_len, bits);
+     }
+ 
++    pub(crate) fn record_invalidate_only(&mut self, range: Option<ImportedRange>) {
++        let Some((memory, start, end, mem_len)) = range else {
++            return;
++        };
++        self.record(memory, start, end, mem_len, ACCESS_WRITE);
++    }
++
+     pub(crate) fn record_over_copies(&mut self, copies: &[OverCopy], into: bool) {
+-        let access = if into { ACCESS_READ } else { ACCESS_WRITE };
++        let access = if into {
++            ACCESS_READ
++        } else {
++            ACCESS_READ | ACCESS_WRITE
++        };
+         for copy in copies {
+             if let Some((memory, start, end, mem_len)) = copy.host_import {
+                 self.record(memory, start, end, mem_len, access);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 6c196a4..29063f8 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1674,13 +1674,16 @@ fn begin_inner(
+             for t in pass.targets() {
+                 let reads = matches!(t.metal_load, crate::LoadAction::Load);
+                 let writes = !matches!(t.metal_store, crate::StoreAction::DontCare);
+-                let access = match (reads, writes) {
+-                    (true, true) => Access::ReadWrite,
+-                    (true, false) => Access::Read,
+-                    (false, true) => Access::Write,
+-                    (false, false) => Access::Write,
+-                };
+-                building.record_manifest_texture(TextureObject::object(&t.texture), access);
++                match (reads, writes) {
++                    (true, true) => building
++                        .record_manifest_texture(TextureObject::object(&t.texture), Access::ReadWrite),
++                    (true, false) => building
++                        .record_manifest_texture(TextureObject::object(&t.texture), Access::Read),
++                    (false, true) => building
++                        .record_manifest_texture(TextureObject::object(&t.texture), Access::Write),
++                    (false, false) => building
++                        .record_manifest_texture_invalidate_only(TextureObject::object(&t.texture)),
++                }
+             }
+             let saved_barriers = if pass.targets().any(|t| t.moves()) { 2 } else { 1 };
+             core.counters.note_pf_fused_pair(
+@@ -1738,13 +1741,16 @@ fn begin_inner(
+     for t in pass.targets() {
+         let reads = matches!(t.metal_load, crate::LoadAction::Load);
+         let writes = !matches!(t.metal_store, crate::StoreAction::DontCare);
+-        let access = match (reads, writes) {
+-            (true, true) => Access::ReadWrite,
+-            (true, false) => Access::Read,
+-            (false, true) => Access::Write,
+-            (false, false) => Access::Write,
+-        };
+-        building.record_manifest_texture(TextureObject::object(&t.texture), access);
++        match (reads, writes) {
++            (true, true) => building
++                .record_manifest_texture(TextureObject::object(&t.texture), Access::ReadWrite),
++            (true, false) => building
++                .record_manifest_texture(TextureObject::object(&t.texture), Access::Read),
++            (false, true) => building
++                .record_manifest_texture(TextureObject::object(&t.texture), Access::Write),
++            (false, false) => building
++                .record_manifest_texture_invalidate_only(TextureObject::object(&t.texture)),
++        }
+     }
+     if pass.resolving {
+         for r in pass.resolves() {
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 2abb56b..9cfc1b7 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -585,7 +585,16 @@ pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
+     let mut infos: Vec<Info<'_>> = Vec::with_capacity(1);
+     for staged in segments {
+         match infos.last_mut() {
+-            Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
++            Some(last)
++                if staged.waits.is_empty()
++                    && last.signals.is_empty()
++                    && last
++                        .manifest
++                        .entries
++                        .len()
++                        .saturating_add(staged.manifest.entries.len())
++                        <= 40 =>
++            {
+                 last.commands.extend(staged.command);
+                 last.signals = &staged.signals;
+                 last.manifest.merge(&staged.manifest);

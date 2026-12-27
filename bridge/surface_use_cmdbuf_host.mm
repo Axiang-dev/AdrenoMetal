@@ -94,6 +94,7 @@ bool nmb_device_set_phase1_turnip_hooks(const NmbDevice *, void (*)(const void *
 bool nmb_device_set_turnip_store_dontcare_hook(const NmbDevice *, void (*)(void *, uint32_t, bool, bool)) { return true; }
 bool nmb_device_set_turnip_surface_gen_hook(const NmbDevice *, uint64_t (*)(uint64_t)) { return true; }
 bool nmb_buffer_set_surface_seed_source(NmbBuffer *, NmbSurfaceSeedFn, const void *) { return true; }
+uint64_t nmb_buffer_host_import_memory(const NmbBuffer *) { return 0; }
 bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t cap, uint32_t *w) {
     if (out && cap >= 6) memset(out, 0, 6 * sizeof(uint64_t));
     if (w) *w = (out && cap >= 6) ? 6 : 0;
@@ -111,6 +112,7 @@ uint64_t nmb_purge_age_ms(void) { return 5000; }
 bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
 bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { return true; }
+bool nmb_command_buffer_manifest_incomplete(const NmbCommandBuffer *) { return false; }
 int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { return 0; }
 bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *) { return true; }
 

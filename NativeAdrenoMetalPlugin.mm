@@ -505,7 +505,7 @@ static id deviceForPort(unsigned port) {
         else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
         if (bootArgSet("m2v-honest-samples=1")) setenv("METAL2VULKAN_HONEST_SAMPLES", "1", 1);
         else unsetenv("METAL2VULKAN_HONEST_SAMPLES");
-        if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);
+        if (bootArgValue("m2v-wait-sched-surface=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", m6Val, 1);
         else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
         // Track A P0-A: route SimdMatrix compute kernels on Cluster32 (wave64) to Tier::Emulated workgroup exchange
         // (preventing Turnip ir3_lower_subgroups dynamic-shuffle loops & ir3_ra.c:2885 crash).
@@ -516,10 +516,10 @@ static id deviceForPort(unsigned port) {
         else setenv("METAL2VULKAN_MATRIX_EMULATED", "1", 0);
         if (bootArgSet("m2v-mps-apple7=1")) setenv("METAL2VULKAN_MPS_APPLE7", "1", 1);
         else setenv("METAL2VULKAN_MPS_APPLE7", "0", 0);
-        // Phase 3 T-3.1: bounded (<= 32 pending, immediate memory-pressure flush) IOSurface import grace cache
-        // default 500 ms in render server (m2v-hold-grace-ms=0 kill-switch preserved).
+        // Phase 3 T-3.1 + M3-4B: bounded (<= 96 pending, <= 128 MiB, immediate memory-pressure flush)
+        // IOSurface import grace cache default 500 ms in render server and WebKit.GPU (m2v-hold-grace-ms=0 kill-switch preserved).
         if (bootArgValue("m2v-hold-grace-ms=", m6Val, sizeof m6Val)) setenv("NATIVE_METAL_HOLD_GRACE_MS", m6Val, 1);
-        else if (nativeIsRenderServer()) setenv("NATIVE_METAL_HOLD_GRACE_MS", "500", 1);
+        else if (nativeIsRenderServer() || !strcmp(getprogname(), "com.apple.WebKit.GPU")) setenv("NATIVE_METAL_HOLD_GRACE_MS", "500", 1);
         else unsetenv("NATIVE_METAL_HOLD_GRACE_MS");
         if (bootArgSet("m2v-surf-stats=1")) setenv("NATIVE_METAL_SURF_STATS", "1", 1);
         else unsetenv("NATIVE_METAL_SURF_STATS");

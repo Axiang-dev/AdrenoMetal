@@ -98,6 +98,25 @@ bool nmb_buffer_set_surface_seed_source(NmbBuffer *, NmbSurfaceSeedFn fn, const 
     gLastSeedCtx = ctx;
     return true;
 }
+static std::atomic<uint64_t> gHostImportMemHandle{0x12340000ULL};
+static std::atomic<bool> gManifestIncomplete{false};
+static std::atomic<uint32_t> gSetSurfaceIdCalls{0};
+static std::atomic<uint64_t> gLastSetSurfaceMem{0};
+static std::atomic<uint32_t> gLastSetSurfaceId{0};
+static std::atomic<uint32_t> gSetSurfaceIdReturn{1};
+static uint32_t mockSetSurfaceId(uint64_t rawMem, uint32_t surfId) {
+    gSetSurfaceIdCalls.fetch_add(1);
+    gLastSetSurfaceMem.store(rawMem);
+    gLastSetSurfaceId.store(surfId);
+    return gSetSurfaceIdReturn.load();
+}
+uint64_t nmb_buffer_host_import_memory(const NmbBuffer *b) {
+    return b ? gHostImportMemHandle.load() : 0;
+}
+extern "C" void native_bridge_metal_set_surface_lock_waits_for_test(bool on, uint32_t (*setSurfaceId)(uint64_t, uint32_t));
+extern "C" void native_bridge_metal_set_wait_sched_surface_mode_for_test(int mode);
+extern "C" void native_bridge_metal_set_hold_grace_ms(uint32_t ms);
+extern "C" uint64_t native_bridge_metal_relieve_memory(void);
 bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t cap, uint32_t *w) {
     if (out && cap >= 6) memset(out, 0, 6 * sizeof(uint64_t));
     if (w) *w = (out && cap >= 6) ? 6 : 0;
@@ -115,6 +134,7 @@ uint64_t nmb_purge_age_ms(void) { return 5000; }
 bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *out) { if (out) memset(out, 0, sizeof(*out)); return true; }
 bool nmb_command_buffer_enqueue(NmbCommandBuffer *) { return true; }
 bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer *) { gWaitScheduledCalls.fetch_add(1); return true; }
+bool nmb_command_buffer_manifest_incomplete(const NmbCommandBuffer *) { return gManifestIncomplete.load(); }
 int nmb_command_buffer_wait(NmbCommandBuffer *, uint64_t) { gWaitCalls.fetch_add(1); return gWaitResult.load(); }
 bool nmb_command_buffer_native_presentation(const NmbCommandBuffer *cb) {
     if (cb) const_cast<NmbCommandBuffer *>(cb)->native_pres = true;
@@ -646,6 +666,143 @@ int main() {
                 [snapshot waitUntilCompleted];
             }
             CFRelease(surf);
+
+            // 4b. M3-4A: kernel kAGXParamsSurfaceLockWaits + "IOSurfID" + Guardrails A1/A2/A3
+            if (waitSurf && !isWS) {
+                native_bridge_metal_set_surface_lock_waits_for_test(true, mockSetSurfaceId);
+                native_bridge_metal_set_wait_sched_surface_mode_for_test(1);
+                gManifestIncomplete.store(false);
+                gSetSurfaceIdReturn.store(1);
+                gSetSurfaceIdCalls.store(0);
+
+                // (i) Single-plane registered IOSurface + complete manifest => skips waitUntilCompleted
+                IOSurfaceRef sp = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                    (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
+                    (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @64,
+                    (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
+                });
+                const uint32_t spId = IOSurfaceGetID(sp);
+                id<MTLTexture> spTex = [dev newTextureWithDescriptor:sd iosurface:sp plane:0];
+                CHECK(spTex != nil, "M3-4A single-plane IOSurface texture");
+                CHECK(gSetSurfaceIdCalls.load() == 1 && gLastSetSurfaceMem.load() == gHostImportMemHandle.load() &&
+                      gLastSetSurfaceId.load() == spId && spId != 0,
+                      "M3-4A registered IOSurfID on import before first submit");
+                {
+                    auto *rpSp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpSp.colorAttachments[0].texture = spTex;
+                    rpSp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpSp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cbSp = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> encSp = [cbSp renderCommandEncoderWithDescriptor:rpSp];
+                    [encSp endEncoding];
+                    gWaitCalls.store(0); gWaitScheduledCalls.store(0);
+                    [cbSp commit];
+                    [cbSp waitUntilScheduled];
+                    CHECK(gWaitScheduledCalls.load() == 1, "M3-4A wait_scheduled called");
+                    CHECK(gWaitCalls.load() == 0, "M3-4A single-plane SurfaceLockWaits skips sync waitUntilCompleted");
+                    [cbSp waitUntilCompleted];
+                }
+
+                // (ii) Kill-switch mode=2 forces legacy sync wait even with SurfaceLockWaits=1
+                native_bridge_metal_set_wait_sched_surface_mode_for_test(2);
+                {
+                    auto *rpSp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpSp.colorAttachments[0].texture = spTex;
+                    rpSp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpSp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cb2 = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> enc2 = [cb2 renderCommandEncoderWithDescriptor:rpSp];
+                    [enc2 endEncoding];
+                    gWaitCalls.store(0);
+                    [cb2 commit]; [cb2 waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 1, "M3-4A mode=2 kill-switch forces sync wait");
+                    [cb2 waitUntilCompleted];
+                }
+                native_bridge_metal_set_wait_sched_surface_mode_for_test(1);
+
+                // (iii) Guardrail A1: incomplete manifest conservatively falls back to sync wait
+                gManifestIncomplete.store(true);
+                {
+                    auto *rpSp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpSp.colorAttachments[0].texture = spTex;
+                    rpSp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpSp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cbInc = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> encInc = [cbInc renderCommandEncoderWithDescriptor:rpSp];
+                    [encInc endEncoding];
+                    gWaitCalls.store(0);
+                    [cbInc commit]; [cbInc waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 1, "M3-4A incomplete manifest falls back to sync wait");
+                    [cbInc waitUntilCompleted];
+                }
+                gManifestIncomplete.store(false);
+
+                // (iv) Guardrail A2: failed SetMetadata (setSurfaceId returns 0) falls back to sync wait
+                gSetSurfaceIdReturn.store(0);
+                IOSurfaceRef spFail = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                    (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
+                    (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @64,
+                    (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
+                });
+                id<MTLTexture> spFailTex = [dev newTextureWithDescriptor:sd iosurface:spFail plane:0];
+                {
+                    auto *rpF = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpF.colorAttachments[0].texture = spFailTex;
+                    rpF.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpF.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cbF = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> encF = [cbF renderCommandEncoderWithDescriptor:rpF];
+                    [encF endEncoding];
+                    gWaitCalls.store(0);
+                    [cbF commit]; [cbF waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 1, "M3-4A unregistered IOSurfID falls back to sync wait");
+                    [cbF waitUntilCompleted];
+                }
+                gSetSurfaceIdReturn.store(1);
+
+                // (v) Guardrail A3: multi-plane YCbCr IOSurface preserves sync wait + immediate seed bump
+                IOSurfaceRef yuv = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                    (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
+                    (id)kIOSurfacePixelFormat: @((uint32_t)0x34323076), // '420v'
+                    (id)kIOSurfacePlaneInfo: @[
+                        @{ (id)kIOSurfacePlaneWidth: @16, (id)kIOSurfacePlaneHeight: @16,
+                           (id)kIOSurfacePlaneBytesPerElement: @1, (id)kIOSurfacePlaneBytesPerRow: @64,
+                           (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @1024 },
+                        @{ (id)kIOSurfacePlaneWidth: @8, (id)kIOSurfacePlaneHeight: @8,
+                           (id)kIOSurfacePlaneBytesPerElement: @2, (id)kIOSurfacePlaneBytesPerRow: @64,
+                           (id)kIOSurfacePlaneOffset: @1024, (id)kIOSurfacePlaneSize: @512 },
+                    ],
+                });
+                if (yuv && IOSurfaceGetPlaneCount(yuv) >= 2) {
+                    auto *yd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:16 mipmapped:NO];
+                    yd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                    id<MTLTexture> yTex = [dev newTextureWithDescriptor:yd iosurface:yuv plane:0];
+                    if (yTex) {
+                        auto *rpY = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rpY.colorAttachments[0].texture = yTex;
+                        rpY.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rpY.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLCommandBuffer> cbY = [q commandBuffer];
+                        id<MTLRenderCommandEncoder> encY = [cbY renderCommandEncoderWithDescriptor:rpY];
+                        [encY endEncoding];
+                        gWaitCalls.store(0);
+                        [cbY commit]; [cbY waitUntilScheduled];
+                        CHECK(gWaitCalls.load() == 1, "M3-4A multi-plane YCbCr preserves sync wait");
+                        [cbY waitUntilCompleted];
+                    }
+                    CFRelease(yuv);
+                }
+
+                // (vi) M3-4B Guardrail B1: memory pressure relieve immediately flushes grace-held imports
+                native_bridge_metal_set_hold_grace_ms(500);
+                native_bridge_metal_relieve_memory();
+                native_bridge_metal_set_hold_grace_ms(0);
+
+                CFRelease(spFail);
+                CFRelease(sp);
+                native_bridge_metal_set_wait_sched_surface_mode_for_test(-1);
+                native_bridge_metal_set_surface_lock_waits_for_test(false, nullptr);
+            }
         }
 
         // 5. GAP-4 Tier 4A: intra-process MTLSharedEventHandle round-trip + dealloc weak invalidation

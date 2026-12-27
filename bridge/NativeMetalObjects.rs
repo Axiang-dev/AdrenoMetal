@@ -1064,6 +1064,12 @@ pub unsafe extern "C" fn nmb_buffer_set_surface_seed_source(
     })
 }
 
+/// Raw `VkDeviceMemory` handle for an imported host-memory buffer (for Turnip `IOSurfID` metadata), or `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_buffer_host_import_memory(buffer: *const NmbBuffer) -> u64 {
+    guard(0, || Ok(get(buffer)?.0.slot()?.host_import_memory_raw()))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_buffer_release(buffer: *mut NmbBuffer) {
     release(buffer)
@@ -2616,6 +2622,11 @@ pub extern "C" fn nmb_command_buffer_wait_scheduled(command_buffer: *mut NmbComm
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_command_buffer_manifest_incomplete(command_buffer: *const NmbCommandBuffer) -> bool {
+    guard(true, || Ok(get(command_buffer)?.0.manifest_incomplete()))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_command_buffer_native_presentation(command_buffer: *const NmbCommandBuffer) -> bool {
     guard(false, || {
         get(command_buffer)?.0.schedule_native_presentation().map_err(e("native presentation"))?;
@@ -2959,6 +2970,9 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
         let d = get(descriptor)?;
         let mut pass = RenderPassDescriptor::default();
         for (slot, a) in pass.color_attachments.iter_mut().zip(d.colors.iter()) {
+            if a.texture.is_null() && a.resolve_texture.is_null() {
+                continue;
+            }
             slot.texture = texture_of(a)?;
             slot.resolve_texture = optional(a.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
             slot.resolve_level = narrow(a.resolve_level)?;
@@ -2971,32 +2985,36 @@ pub extern "C" fn nmb_render_encoder_new(command_buffer: *mut NmbCommandBuffer, 
             slot.store_action = StoreAction::from_raw(a.store).map_err(e("store action"))?;
             slot.clear_color = ClearColor::new(a.clear[0], a.clear[1], a.clear[2], a.clear[3]);
         }
-        let depth = &mut pass.depth_attachment;
-        depth.texture = texture_of(&d.depth)?;
-        depth.resolve_texture = optional(d.depth.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
-        depth.resolve_level = narrow(d.depth.resolve_level)?;
-        depth.resolve_slice = narrow(d.depth.resolve_slice)?;
-        depth.resolve_depth_plane = narrow(d.depth.resolve_depth_plane)?;
-        depth.depth_resolve_filter = MultisampleDepthResolveFilter::from_raw(d.depth.resolve_filter).map_err(e("depth resolve filter"))?;
-        depth.level = narrow(d.depth.level)?;
-        depth.slice = narrow(d.depth.slice)?;
-        if d.depth.depth_plane != 0 && depth.texture.as_ref().is_some_and(|texture| texture.descriptor().texture_type == TextureType::Type3D) { return Err("upstream runtime does not render into a 3D depth plane".into()); }
-        depth.load_action = LoadAction::from_raw(d.depth.load).map_err(e("load action"))?;
-        depth.store_action = StoreAction::from_raw(d.depth.store).map_err(e("store action"))?;
-        depth.clear_depth = d.depth.clear[0];
-        let stencil = &mut pass.stencil_attachment;
-        stencil.texture = texture_of(&d.stencil)?;
-        stencil.resolve_texture = optional(d.stencil.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
-        stencil.resolve_level = narrow(d.stencil.resolve_level)?;
-        stencil.resolve_slice = narrow(d.stencil.resolve_slice)?;
-        stencil.resolve_depth_plane = narrow(d.stencil.resolve_depth_plane)?;
-        stencil.stencil_resolve_filter = MultisampleStencilResolveFilter::from_raw(d.stencil.resolve_filter).map_err(e("stencil resolve filter"))?;
-        stencil.level = narrow(d.stencil.level)?;
-        stencil.slice = narrow(d.stencil.slice)?;
-        if d.stencil.depth_plane != 0 && stencil.texture.as_ref().is_some_and(|texture| texture.descriptor().texture_type == TextureType::Type3D) { return Err("upstream runtime does not render into a 3D depth plane".into()); }
-        stencil.load_action = LoadAction::from_raw(d.stencil.load).map_err(e("load action"))?;
-        stencil.store_action = StoreAction::from_raw(d.stencil.store).map_err(e("store action"))?;
-        stencil.clear_stencil = d.stencil.clear[0] as u32;
+        if !d.depth.texture.is_null() || !d.depth.resolve_texture.is_null() {
+            let depth = &mut pass.depth_attachment;
+            depth.texture = texture_of(&d.depth)?;
+            depth.resolve_texture = optional(d.depth.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
+            depth.resolve_level = narrow(d.depth.resolve_level)?;
+            depth.resolve_slice = narrow(d.depth.resolve_slice)?;
+            depth.resolve_depth_plane = narrow(d.depth.resolve_depth_plane)?;
+            depth.depth_resolve_filter = MultisampleDepthResolveFilter::from_raw(d.depth.resolve_filter).map_err(e("depth resolve filter"))?;
+            depth.level = narrow(d.depth.level)?;
+            depth.slice = narrow(d.depth.slice)?;
+            if d.depth.depth_plane != 0 && depth.texture.as_ref().is_some_and(|texture| texture.descriptor().texture_type == TextureType::Type3D) { return Err("upstream runtime does not render into a 3D depth plane".into()); }
+            depth.load_action = LoadAction::from_raw(d.depth.load).map_err(e("load action"))?;
+            depth.store_action = StoreAction::from_raw(d.depth.store).map_err(e("store action"))?;
+            depth.clear_depth = d.depth.clear[0];
+        }
+        if !d.stencil.texture.is_null() || !d.stencil.resolve_texture.is_null() {
+            let stencil = &mut pass.stencil_attachment;
+            stencil.texture = texture_of(&d.stencil)?;
+            stencil.resolve_texture = optional(d.stencil.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
+            stencil.resolve_level = narrow(d.stencil.resolve_level)?;
+            stencil.resolve_slice = narrow(d.stencil.resolve_slice)?;
+            stencil.resolve_depth_plane = narrow(d.stencil.resolve_depth_plane)?;
+            stencil.stencil_resolve_filter = MultisampleStencilResolveFilter::from_raw(d.stencil.resolve_filter).map_err(e("stencil resolve filter"))?;
+            stencil.level = narrow(d.stencil.level)?;
+            stencil.slice = narrow(d.stencil.slice)?;
+            if d.stencil.depth_plane != 0 && stencil.texture.as_ref().is_some_and(|texture| texture.descriptor().texture_type == TextureType::Type3D) { return Err("upstream runtime does not render into a 3D depth plane".into()); }
+            stencil.load_action = LoadAction::from_raw(d.stencil.load).map_err(e("load action"))?;
+            stencil.store_action = StoreAction::from_raw(d.stencil.store).map_err(e("store action"))?;
+            stencil.clear_stencil = d.stencil.clear[0] as u32;
+        }
         pass.render_target_width = narrow(d.width)?;
         pass.render_target_height = narrow(d.height)?;
         pass.render_target_array_length = narrow(d.array_length)?;
