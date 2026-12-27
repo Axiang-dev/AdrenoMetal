@@ -1507,11 +1507,27 @@ static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead 
 // T-3.1 + M3-4B bounded grace-period cache + E2 observation counters (under gSurfaceImportLock for ring).
 static constexpr size_t kHeldImportPendingCap=96;
 static constexpr uint64_t kHeldImportPendingBytesCap=128ULL*1024ULL*1024ULL;
+static std::atomic<uint64_t> gHeldImportPendingBytesCapOverride{kHeldImportPendingBytesCap};
 static std::atomic<bool> gKernelSurfaceLockWaits{false};
 static std::atomic<uint32_t (*)(uint64_t,uint32_t)> gTurnipSetSurfaceId{nullptr};
+static kern_return_t (*gSurfaceLockFn)(IOSurfaceRef,IOSurfaceLockOptions,uint32_t *)=IOSurfaceLock;
+static kern_return_t (*gSurfaceUnlockFn)(IOSurfaceRef,IOSurfaceLockOptions,uint32_t *)=IOSurfaceUnlock;
 extern "C" void native_bridge_metal_set_surface_lock_waits_for_test(bool on,uint32_t (*setSurfaceId)(uint64_t,uint32_t)) {
  gTurnipSetSurfaceId.store(setSurfaceId,std::memory_order_release);
  gKernelSurfaceLockWaits.store(on && setSurfaceId!=nullptr,std::memory_order_release);
+}
+extern "C" void native_bridge_metal_set_surface_lock_hooks_for_test(
+ kern_return_t (*lockFn)(IOSurfaceRef,IOSurfaceLockOptions,uint32_t *),
+ kern_return_t (*unlockFn)(IOSurfaceRef,IOSurfaceLockOptions,uint32_t *)) {
+ gSurfaceLockFn=lockFn?lockFn:IOSurfaceLock;
+ gSurfaceUnlockFn=unlockFn?unlockFn:IOSurfaceUnlock;
+}
+extern "C" size_t native_bridge_metal_held_import_count_for_test(void) {
+ std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+ return gHeldImports.size();
+}
+extern "C" void native_bridge_metal_set_held_bytes_cap_for_test(uint64_t bytes) {
+ gHeldImportPendingBytesCapOverride.store(bytes?bytes:kHeldImportPendingBytesCap,std::memory_order_relaxed);
 }
 struct EvictedSurfaceId {uint64_t identity,address,bytes,evictedUs,seq;};
 static constexpr uint32_t kEvictedRingSize=128;
@@ -1601,8 +1617,9 @@ static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
    ++it;
   }
  }
- // Enforce hard pending-release caps (<= 96 entries and <= 128 MiB): evict oldest idle entries immediately.
- while(!all && (pending>kHeldImportPendingCap || pendingBytes>kHeldImportPendingBytesCap)) {
+ // Enforce hard pending-release caps (<= 96 entries and <= bytesCap, default 128 MiB): evict oldest idle entries immediately.
+ const uint64_t bytesCap=gHeldImportPendingBytesCapOverride.load(std::memory_order_relaxed);
+ while(!all && (pending>kHeldImportPendingCap || pendingBytes>bytesCap)) {
   auto oldest=gHeldImports.end();
   for(auto it=gHeldImports.begin();it!=gHeldImports.end();++it) {
    if(it->second.idleSinceUs && (oldest==gHeldImports.end() || it->second.idleSinceUs<oldest->second.idleSinceUs))
@@ -1767,10 +1784,12 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
   // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
   // strictly after m2v unregisters the VkDeviceMemory in free_own().
   nmb_buffer_set_surface_seed_source(handle,surfaceSeed,(const void *)surface);
-  // M3-4A: register "IOSurfID" metadata with the kernel strictly before any submission can reference
-  // this imported BO so kernel IOSurfaceLock waits on the last-writer GPU fence (Opd2515AgxSurface.h).
+  // M3-4A: register "IOSurfID" metadata strictly for single-plane surfaces before any submission
+  // can reference this imported BO. Multi-plane YCbCr surfaces (planes >= 2) always take the
+  // synchronous wait path (writtenSurfaceNeedsSyncWait=YES) and rely on non-blocking AvoidSync
+  // seed bumps for NativeMetalYCbCr refresh coherence.
   bool surfaceIdReg=false;
-  if(value.identity!=0) {
+  if(value.identity!=0 && IOSurfaceGetPlaneCount(surface)<2) {
    if(auto setIdFn=gTurnipSetSurfaceId.load(std::memory_order_acquire)) {
     const uint64_t rawMem=nmb_buffer_host_import_memory(handle);
     if(rawMem!=0 && setIdFn(rawMem,(uint32_t)value.identity)!=0) surfaceIdReg=true;
@@ -5043,8 +5062,9 @@ struct SignaledSharedEvent {
  if(!surf)return;
  self.nativePresentation=YES;
  // Multi-plane YCbCr requires immediate seed bump after GPU completion before waitUntilScheduled
- // returns (NativeMetalYCbCr refresh coherence). Unregistered BOs (e.g. id==0 or SetMetadata failure)
- // cannot rely on kernel IOSurfaceLock synchronization and must conservatively sync.
+ // returns (NativeMetalYCbCr refresh coherence). Unregistered BOs (e.g. id==0, SetMetadata ioctl
+ // error, or kernel nameImport refusal) cannot rely on kernel IOSurfaceLock synchronization and
+ // must conservatively sync.
  if(IOSurfaceGetPlaneCount(surf)>=2 || !texture.surfaceIdRegistered)
   self.writtenSurfaceNeedsSyncWait=YES;
  if(!bumpSeed)return;
@@ -5061,10 +5081,21 @@ struct SignaledSharedEvent {
  {std::lock_guard<std::mutex> lock(_writtenSurfaceLock);surfaces.swap(_writtenSurfaces);}
  for(IOSurfaceRef surf : surfaces) {
   if(bump) {
-   // Cross-process GPU write coherence (e.g. VTMetalTransferSession -> WindowServer YCbCr):
-   // bump kernel-global IOSurfaceGetSeed() strictly AFTER GPU completion without blocking on sync.
-   IOSurfaceLock(surf,kIOSurfaceLockAvoidSync,nullptr);
-   IOSurfaceUnlock(surf,kIOSurfaceLockAvoidSync,nullptr);
+   // Cross-process GPU write coherence (e.g. VTMetalTransferSession -> WindowServer YCbCr,
+   // or read-only Over shadow textures keyed on IOSurfaceGetSeed()):
+   // Try non-blocking AvoidSync first (always succeeds on unregistered & multi-plane surfaces).
+   // When kernel SurfaceLockWaits holds our GPU cache as current on a registered single-plane
+   // surface, AvoidSync returns kIOReturnCannotLock (Opd2515AgxSurface.h); fall back to a plain
+   // write lock strictly after GPU completion so IOSurfaceGetSeed() still advances.
+   // Never call IOSurfaceUnlock if IOSurfaceLock failed!
+   const kern_return_t kr=gSurfaceLockFn(surf,kIOSurfaceLockAvoidSync,nullptr);
+   if(kr==kIOReturnSuccess) {
+    gSurfaceUnlockFn(surf,kIOSurfaceLockAvoidSync,nullptr);
+   } else if(kr==kIOReturnCannotLock && gKernelSurfaceLockWaits.load(std::memory_order_acquire)) {
+    if(gSurfaceLockFn(surf,0,nullptr)==kIOReturnSuccess) {
+     gSurfaceUnlockFn(surf,0,nullptr);
+    }
+   }
   }
   CFRelease(surf);
  }

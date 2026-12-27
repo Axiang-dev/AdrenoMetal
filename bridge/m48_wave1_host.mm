@@ -114,9 +114,48 @@ uint64_t nmb_buffer_host_import_memory(const NmbBuffer *b) {
     return b ? gHostImportMemHandle.load() : 0;
 }
 extern "C" void native_bridge_metal_set_surface_lock_waits_for_test(bool on, uint32_t (*setSurfaceId)(uint64_t, uint32_t));
+extern "C" void native_bridge_metal_set_surface_lock_hooks_for_test(
+    kern_return_t (*lockFn)(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *),
+    kern_return_t (*unlockFn)(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *));
+extern "C" size_t native_bridge_metal_held_import_count_for_test(void);
+extern "C" void native_bridge_metal_set_held_bytes_cap_for_test(uint64_t bytes);
 extern "C" void native_bridge_metal_set_wait_sched_surface_mode_for_test(int mode);
 extern "C" void native_bridge_metal_set_hold_grace_ms(uint32_t ms);
+extern "C" void native_bridge_metal_trim_surface_imports(void);
 extern "C" uint64_t native_bridge_metal_relieve_memory(void);
+
+// Simulated kernel Opd2515AgxSurface lock model for OPEN-1 Red->Green verification:
+// when a single-plane surface is registered and GPU writes to it, kernel device cache becomes
+// `current` so IOSurfaceLock(kIOSurfaceLockAvoidSync) returns kIOReturnCannotLock, while plain
+// IOSurfaceLock(0) waits/clears `current` and increments IOSurfaceGetSeed().
+static std::atomic<IOSurfaceRef> gSimCurrentSurf{nullptr};
+static std::atomic<bool> gSimCacheCurrent{false};
+static std::atomic<uint32_t> gSimAvoidSyncRefused{0};
+static std::atomic<uint32_t> gSimPlainLockOk{0};
+static std::atomic<uint32_t> gSimActiveLocks{0};
+static std::atomic<uint32_t> gSimBadUnlocks{0};
+static kern_return_t simSurfaceLock(IOSurfaceRef s, IOSurfaceLockOptions opts, uint32_t *seed) {
+    if (s == gSimCurrentSurf.load(std::memory_order_acquire) && gSimCacheCurrent.load(std::memory_order_acquire)) {
+        if (opts & kIOSurfaceLockAvoidSync) {
+            gSimAvoidSyncRefused.fetch_add(1, std::memory_order_relaxed);
+            return kIOReturnCannotLock;
+        }
+        gSimCacheCurrent.store(false, std::memory_order_release);
+        gSimPlainLockOk.fetch_add(1, std::memory_order_relaxed);
+    }
+    const kern_return_t kr = IOSurfaceLock(s, opts, seed);
+    if (kr == kIOReturnSuccess) gSimActiveLocks.fetch_add(1, std::memory_order_relaxed);
+    return kr;
+}
+static kern_return_t simSurfaceUnlock(IOSurfaceRef s, IOSurfaceLockOptions opts, uint32_t *seed) {
+    uint32_t cur = gSimActiveLocks.load(std::memory_order_relaxed);
+    while (cur > 0 && !gSimActiveLocks.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {}
+    if (cur == 0) {
+        gSimBadUnlocks.fetch_add(1, std::memory_order_relaxed);
+        return kIOReturnError;
+    }
+    return IOSurfaceUnlock(s, opts, seed);
+}
 bool nmb_device_phase1_m47_stats(const NmbDevice *, uint64_t *out, uint32_t cap, uint32_t *w) {
     if (out && cap >= 6) memset(out, 0, 6 * sizeof(uint64_t));
     if (w) *w = (out && cap >= 6) ? 6 : 0;
@@ -321,9 +360,10 @@ bool nmb_binary_archive_serialize(NmbBinaryArchive *, const char *) { return tru
 uint64_t nmb_buffer_gpu_address(const NmbBuffer *) { return 0; }
 bool nmb_buffer_hold(const NmbBuffer *) { return true; }
 void nmb_buffer_unhold(const NmbBuffer *) {}
-NmbHeap *nmb_heap_new(NmbDevice *, uint64_t, uint64_t, uint64_t) { return nullptr; }
-void nmb_heap_release(NmbHeap *) {}
-uint64_t nmb_heap_size(const NmbHeap *) { return 0; }
+struct NmbHeap { uint64_t size = 4096; };
+NmbHeap *nmb_heap_new(NmbDevice *, uint64_t size, uint64_t, uint64_t) { return new NmbHeap{size ? size : 4096}; }
+void nmb_heap_release(NmbHeap *h) { delete h; }
+uint64_t nmb_heap_size(const NmbHeap *h) { return h ? h->size : 0; }
 uint64_t nmb_heap_used_size(const NmbHeap *) { return 0; }
 uint64_t nmb_heap_allocated_size(const NmbHeap *) { return 0; }
 uint64_t nmb_heap_max_available_size(const NmbHeap *, uint64_t) { return 0; }
@@ -332,9 +372,13 @@ NmbBuffer *nmb_heap_new_buffer(const NmbHeap *, uint64_t, uint64_t, uint64_t) { 
 NmbTexture *nmb_heap_new_texture(const NmbHeap *, const struct NmbTextureDescriptor *, uint64_t) { return nullptr; }
 bool nmb_device_heap_texture_size_and_align(const NmbDevice *, const struct NmbTextureDescriptor *, uint64_t[2]) { return true; }
 bool nmb_device_heap_buffer_size_and_align(const NmbDevice *, uint64_t, uint64_t, uint64_t[2]) { return true; }
-NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, NmbSurfaceSeedFn, const void *) { return nullptr; }
+NmbTexture *nmb_texture_new_on_surface(NmbDevice *, NmbBuffer *, const struct NmbTextureDescriptor *d, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, NmbSurfaceSeedFn, const void *) {
+    auto *t = new NmbTexture(); if (d) t->desc = *d; return t;
+}
 bool nmb_ycbcr_surface_counts(const NmbDevice *, uint64_t[14]) { return true; }
-NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t, uint64_t, uint64_t) { return nullptr; }
+NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *d, uint64_t, uint64_t, uint64_t) {
+    auto *t = new NmbTexture(); if (d) t->desc = *d; return t;
+}
 uint64_t nmb_texture_set_purgeable_state(const NmbTexture *, uint64_t) { return 0; }
 uint64_t nmb_buffer_set_purgeable_state(const NmbBuffer *, uint64_t) { return 0; }
 bool nmb_texture_hold(const NmbTexture *) { return true; }
@@ -760,7 +804,9 @@ int main() {
                 }
                 gSetSurfaceIdReturn.store(1);
 
-                // (v) Guardrail A3: multi-plane YCbCr IOSurface preserves sync wait + immediate seed bump
+                // (v) Guardrail A3 + OPEN-1: multi-plane YCbCr IOSurface MUST NOT register IOSurfID,
+                //     preserves sync wait, and advances seed on 6 consecutive GPU writes!
+                const uint32_t setCallsBeforeYuv = gSetSurfaceIdCalls.load();
                 IOSurfaceRef yuv = IOSurfaceCreate((__bridge CFDictionaryRef)@{
                     (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
                     (id)kIOSurfacePixelFormat: @((uint32_t)0x34323076), // '420v'
@@ -773,29 +819,138 @@ int main() {
                            (id)kIOSurfacePlaneOffset: @1024, (id)kIOSurfacePlaneSize: @512 },
                     ],
                 });
-                if (yuv && IOSurfaceGetPlaneCount(yuv) >= 2) {
-                    auto *yd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:16 mipmapped:NO];
-                    yd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-                    id<MTLTexture> yTex = [dev newTextureWithDescriptor:yd iosurface:yuv plane:0];
-                    if (yTex) {
-                        auto *rpY = [MTLRenderPassDescriptor renderPassDescriptor];
-                        rpY.colorAttachments[0].texture = yTex;
-                        rpY.colorAttachments[0].loadAction = MTLLoadActionClear;
-                        rpY.colorAttachments[0].storeAction = MTLStoreActionStore;
-                        id<MTLCommandBuffer> cbY = [q commandBuffer];
-                        id<MTLRenderCommandEncoder> encY = [cbY renderCommandEncoderWithDescriptor:rpY];
-                        [encY endEncoding];
-                        gWaitCalls.store(0);
-                        [cbY commit]; [cbY waitUntilScheduled];
-                        CHECK(gWaitCalls.load() == 1, "M3-4A multi-plane YCbCr preserves sync wait");
-                        [cbY waitUntilCompleted];
-                    }
-                    CFRelease(yuv);
+                CHECK(yuv != nullptr && IOSurfaceGetPlaneCount(yuv) >= 2, "M3-4A multi-plane 420v IOSurface created");
+                auto *yd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:16 height:16 mipmapped:NO];
+                yd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                id<MTLTexture> yTex = [dev newTextureWithDescriptor:yd iosurface:yuv plane:0];
+                CHECK(yTex != nil, "M3-4A multi-plane YCbCr texture created");
+                CHECK(gSetSurfaceIdCalls.load() == setCallsBeforeYuv,
+                      "OPEN-1 multi-plane YCbCr must NOT register IOSurfID (keeps AvoidSync seed bump fast)");
+                const uint32_t yuvSeed0 = IOSurfaceGetSeed(yuv);
+                for (int round = 0; round < 6; ++round) {
+                    auto *rpY = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpY.colorAttachments[0].texture = yTex;
+                    rpY.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpY.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cbY = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> encY = [cbY renderCommandEncoderWithDescriptor:rpY];
+                    [encY endEncoding];
+                    gWaitCalls.store(0);
+                    [cbY commit]; [cbY waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 1, "M3-4A multi-plane YCbCr preserves sync wait");
+                    [cbY waitUntilCompleted];
+                }
+                CHECK(IOSurfaceGetSeed(yuv) == yuvSeed0 + 6, "OPEN-1 6 consecutive YCbCr writes advance seed 6 times");
+                CFRelease(yuv);
+
+                // (vi) OPEN-1 Red->Green: single-plane registered IOSurface under kernel Opd2515AgxSurface
+                //      model (AvoidSync refused with kIOReturnCannotLock while GPU cache is current) MUST
+                //      fall back to plain write lock post-completion, advance seed 6 times, and NEVER call
+                //      IOSurfaceUnlock after a failed IOSurfaceLock!
+                gSimCurrentSurf.store(sp, std::memory_order_release);
+                gSimAvoidSyncRefused.store(0);
+                gSimPlainLockOk.store(0);
+                gSimActiveLocks.store(0);
+                gSimBadUnlocks.store(0);
+                native_bridge_metal_set_surface_lock_hooks_for_test(simSurfaceLock, simSurfaceUnlock);
+                const uint32_t spSeed0 = IOSurfaceGetSeed(sp);
+                for (int round = 0; round < 6; ++round) {
+                    gSimCacheCurrent.store(true, std::memory_order_release);
+                    auto *rpSp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpSp.colorAttachments[0].texture = spTex;
+                    rpSp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpSp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cbSp = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> encSp = [cbSp renderCommandEncoderWithDescriptor:rpSp];
+                    [encSp endEncoding];
+                    gWaitCalls.store(0);
+                    [cbSp commit];
+                    [cbSp waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 0, "OPEN-1 single-plane still skips waitUntilCompleted on waitUntilScheduled");
+                    [cbSp waitUntilCompleted];
+                }
+                CHECK(gSimAvoidSyncRefused.load() == 6, "OPEN-1 mock kernel refused AvoidSync 6 times");
+                CHECK(gSimPlainLockOk.load() == 6, "OPEN-1 fallback plain write lock succeeded 6 times");
+                CHECK(gSimBadUnlocks.load() == 0, "OPEN-1 zero mismatched IOSurfaceUnlock calls on failed lock");
+                CHECK(IOSurfaceGetSeed(sp) == spSeed0 + 6, "OPEN-1 registered single-plane seed advanced 6 times");
+                native_bridge_metal_set_surface_lock_hooks_for_test(nullptr, nullptr);
+                gSimCurrentSurf.store(nullptr, std::memory_order_release);
+
+                // (vii) Texture view inherits surfaceIdRegistered; blit write skips sync wait; useHeap: falls back to sync wait
+                id<MTLTexture> spView = [spTex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+                CHECK(spView != nil, "M3-4A texture view created");
+                {
+                    auto *rpV = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpV.colorAttachments[0].texture = spView;
+                    rpV.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpV.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cbV = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> encV = [cbV renderCommandEncoderWithDescriptor:rpV];
+                    [encV endEncoding];
+                    gWaitCalls.store(0);
+                    [cbV commit]; [cbV waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 0, "M3-4A texture view inherits surfaceIdRegistered and skips sync wait");
+                    [cbV waitUntilCompleted];
+                }
+                {
+                    id<MTLTexture> srcTex = makeTex(dev, 1);
+                    id<MTLCommandBuffer> cbBlit = [q commandBuffer];
+                    id<MTLBlitCommandEncoder> blit = [cbBlit blitCommandEncoder];
+                    [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                               sourceSize:MTLSizeMake(16,16,1) toTexture:spTex destinationSlice:0 destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0,0,0)];
+                    [blit endEncoding];
+                    gWaitCalls.store(0);
+                    [cbBlit commit]; [cbBlit waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 0, "M3-4A registered blit write skips sync wait");
+                    [cbBlit waitUntilCompleted];
+                }
+                {
+                    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                    hd.size = 4096;
+                    hd.storageMode = MTLStorageModePrivate;
+                    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+                    CHECK(heap != nil, "M3-4A heap created");
+                    auto *rpH = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rpH.colorAttachments[0].texture = spTex;
+                    rpH.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rpH.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLCommandBuffer> cbH = [q commandBuffer];
+                    id<MTLRenderCommandEncoder> encH = [cbH renderCommandEncoderWithDescriptor:rpH];
+                    [encH useHeap:heap];
+                    [encH endEncoding];
+                    gWaitCalls.store(0);
+                    [cbH commit]; [cbH waitUntilScheduled];
+                    CHECK(gWaitCalls.load() == 1, "M3-4A useHeap: conservatively falls back to sync wait");
+                    [cbH waitUntilCompleted];
                 }
 
-                // (vi) M3-4B Guardrail B1: memory pressure relieve immediately flushes grace-held imports
+                // (viii) M3-4B Guardrail B1: memory pressure flush + 96-entry cap + pendingBytes cap
                 native_bridge_metal_set_hold_grace_ms(500);
                 native_bridge_metal_relieve_memory();
+                CHECK(native_bridge_metal_held_import_count_for_test() == 0, "M3-4B baseline held imports empty");
+                @autoreleasepool {
+                    for (int i = 0; i < 100; ++i) {
+                        IOSurfaceRef sTmp = IOSurfaceCreate((__bridge CFDictionaryRef)@{
+                            (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
+                            (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @64,
+                            (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
+                        });
+                        id<MTLTexture> tTmp = [dev newTextureWithDescriptor:sd iosurface:sTmp plane:0];
+                        CHECK(tTmp != nil, "M3-4B held import texture");
+                        CFRelease(sTmp);
+                    }
+                }
+                native_bridge_metal_trim_surface_imports();
+                const size_t heldAfter100 = native_bridge_metal_held_import_count_for_test();
+                CHECK(heldAfter100 == 96, "M3-4B 100 idle imports capped at exactly 96");
+                // Tighten bytes cap to 4096 bytes and trigger trim: must evict down to <= 4096 B
+                native_bridge_metal_set_held_bytes_cap_for_test(4096);
+                native_bridge_metal_trim_surface_imports();
+                CHECK(native_bridge_metal_held_import_count_for_test() <= 4, "M3-4B pendingBytes cap evicted excess idle imports");
+                native_bridge_metal_set_held_bytes_cap_for_test(0);
+                native_bridge_metal_relieve_memory();
+                CHECK(native_bridge_metal_held_import_count_for_test() == 0, "M3-4B memory pressure flushes ALL held imports");
                 native_bridge_metal_set_hold_grace_ms(0);
 
                 CFRelease(spFail);

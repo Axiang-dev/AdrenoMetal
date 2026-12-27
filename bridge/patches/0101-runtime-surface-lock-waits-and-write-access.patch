@@ -97,7 +97,7 @@ index 2c7af91..e7fe53b 100644
          self.last().manifest.mark_incomplete(reason);
      }
 diff --git a/crates/metal2vulkan-runtime/src/obs3.rs b/crates/metal2vulkan-runtime/src/obs3.rs
-index 56a496f..7512cad 100644
+index 56a496f..eedca88 100644
 --- a/crates/metal2vulkan-runtime/src/obs3.rs
 +++ b/crates/metal2vulkan-runtime/src/obs3.rs
 @@ -267,13 +267,26 @@ impl AccessManifest {
@@ -129,6 +129,37 @@ index 56a496f..7512cad 100644
          for copy in copies {
              if let Some((memory, start, end, mem_len)) = copy.host_import {
                  self.record(memory, start, end, mem_len, access);
+@@ -1152,4 +1165,30 @@ mod tests {
+         assert_eq!(snap[1][13], 1);
+         assert_eq!(snap[1][17], 1);
+     }
++
++    #[test]
++    fn write_access_maps_to_read_write_and_invalidate_only_stays_write() {
++        let mut m = AccessManifest::default();
++        let mem_write = vk::DeviceMemory::from_raw(0x1001);
++        let mem_inv = vk::DeviceMemory::from_raw(0x1002);
++        let mem_read = vk::DeviceMemory::from_raw(0x1003);
++        let mem_rw = vk::DeviceMemory::from_raw(0x1004);
++
++        m.record_range(Some((mem_write, 0, 4096, 4096)), Access::Write);
++        m.record_invalidate_only(Some((mem_inv, 0, 4096, 4096)));
++        m.record_range(Some((mem_read, 0, 4096, 4096)), Access::Read);
++        m.record_range(Some((mem_rw, 0, 4096, 4096)), Access::ReadWrite);
++
++        let by_mem = |mem: vk::DeviceMemory| {
++            m.entries
++                .iter()
++                .find(|e| e.memory == mem)
++                .map(|e| e.access)
++                .expect("manifest entry present")
++        };
++        assert_eq!(by_mem(mem_write), ACCESS_READ | ACCESS_WRITE); // 3 = kAccessReadWrite
++        assert_eq!(by_mem(mem_inv), ACCESS_WRITE); // 2 = cache-invalidate only
++        assert_eq!(by_mem(mem_read), ACCESS_READ); // 1 = read only
++        assert_eq!(by_mem(mem_rw), ACCESS_READ | ACCESS_WRITE); // 3 = kAccessReadWrite
++    }
+ }
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
 index 6c196a4..29063f8 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
@@ -182,7 +213,7 @@ index 6c196a4..29063f8 100644
      if pass.resolving {
          for r in pass.resolves() {
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 2abb56b..9cfc1b7 100644
+index 2abb56b..735906e 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -585,7 +585,16 @@ pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
@@ -203,3 +234,47 @@ index 2abb56b..9cfc1b7 100644
                  last.commands.extend(staged.command);
                  last.signals = &staged.signals;
                  last.manifest.merge(&staged.manifest);
+@@ -2966,3 +2975,43 @@ impl Upload {
+         read
+     }
+ }
++
++#[cfg(test)]
++mod m34_manifest_split_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    fn make_staged(n_entries: usize, base_raw: u64) -> Staged {
++        let mut manifest = crate::obs3::AccessManifest::default();
++        for i in 0..n_entries {
++            manifest.record(
++                vk::DeviceMemory::from_raw(base_raw + i as u64),
++                0,
++                4096,
++                4096,
++                crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE,
++            );
++        }
++        Staged {
++            waits: Vec::new(),
++            command: None,
++            signals: Vec::new(),
++            manifest,
++            im_upload_bytes: 0,
++        }
++    }
++
++    #[test]
++    fn infos_merges_at_40_entries_and_splits_at_41() {
++        let exact_40 = [make_staged(20, 0x1000), make_staged(20, 0x2000)];
++        let merged = infos(&exact_40);
++        assert_eq!(merged.len(), 1);
++        assert_eq!(merged[0].manifest.entries.len(), 40);
++
++        let over_40 = [make_staged(20, 0x1000), make_staged(21, 0x2000)];
++        let split = infos(&over_40);
++        assert_eq!(split.len(), 2);
++        assert_eq!(split[0].manifest.entries.len(), 20);
++        assert_eq!(split[1].manifest.entries.len(), 21);
++    }
++}
