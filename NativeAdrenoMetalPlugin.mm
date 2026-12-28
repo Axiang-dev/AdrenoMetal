@@ -503,8 +503,9 @@ static id deviceForPort(unsigned port) {
         else unsetenv("METAL2VULKAN_MAC_FAMILY");
         if (bootArgSet("m2v-msaa=1")) setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
         else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
-        if (bootArgSet("m2v-honest-samples=1")) setenv("METAL2VULKAN_HONEST_SAMPLES", "1", 1);
-        else unsetenv("METAL2VULKAN_HONEST_SAMPLES");
+        // Default ON under singleSample() so clients see honest 1x sample counts (m2v-honest-samples=0 or per-process METAL2VULKAN_HONEST_SAMPLES=0 kill-switch).
+        if (bootArgSet("m2v-honest-samples=0")) setenv("METAL2VULKAN_HONEST_SAMPLES", "0", 1);
+        else setenv("METAL2VULKAN_HONEST_SAMPLES", "1", 0);
         if (bootArgValue("m2v-wait-sched-surface=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", m6Val, 1);
         else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
         // Track A P0-A: route SimdMatrix compute kernels on Cluster32 (wave64) to Tier::Emulated workgroup exchange

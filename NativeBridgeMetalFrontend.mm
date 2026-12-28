@@ -1955,10 +1955,13 @@ static bool singleSample() {
  }();
  return enabled;
 }
+// Advertise only 1x sample support while singleSample() is active so clients like Skia Ganesh
+// do not allocate 4x MSAA stencil attachments whose actual sampleCount=1 fails attachment validation.
+// Set METAL2VULKAN_HONEST_SAMPLES=0 (boot-arg m2v-honest-samples=0) as a kill-switch.
 static bool honestSamplesEnabled() {
  static const bool enabled=[] {
   const char *value=getenv("METAL2VULKAN_HONEST_SAMPLES");
-  return value && strcmp(value,"0")!=0;
+  return !value || strcmp(value,"0")!=0;
  }();
  return enabled;
 }
