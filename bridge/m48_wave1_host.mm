@@ -525,7 +525,7 @@ static id<MTLTexture> makeTex(id<MTLDevice> dev, NSUInteger samples) {
 int main() {
     @autoreleasepool {
         const bool single = !getenv("NATIVE_METAL_SINGLE_SAMPLE") || strcmp(getenv("NATIVE_METAL_SINGLE_SAMPLE"), "0") != 0;
-        const bool honest = getenv("METAL2VULKAN_HONEST_SAMPLES") && strcmp(getenv("METAL2VULKAN_HONEST_SAMPLES"), "0") != 0;
+        const bool honest = !getenv("METAL2VULKAN_HONEST_SAMPLES") || strcmp(getenv("METAL2VULKAN_HONEST_SAMPLES"), "0") != 0;
         const bool macOn = mockMacFamily();
         const bool waitSurf = !getenv("METAL2VULKAN_WAIT_SCHED_SURFACE") || strcmp(getenv("METAL2VULKAN_WAIT_SCHED_SURFACE"), "0") != 0;
 
@@ -543,9 +543,12 @@ int main() {
             CHECK([dev supportsFeatureSet:(MTLFeatureSet)fs] == macOn, "macOS feature set");
         CHECK([dev supportsFeatureSet:(MTLFeatureSet)10002] == YES, "ReadWriteTextureTier2 feature set");
 
+        CHECK([dev supportsTextureSampleCount:0] == NO, "0x sample count refused");
         CHECK([dev supportsTextureSampleCount:1] == YES, "1x sample count");
         const bool expect4x = !(single && honest);
+        CHECK([dev supportsTextureSampleCount:2] == expect4x, "2x sample count honesty");
         CHECK([dev supportsTextureSampleCount:4] == expect4x, "4x sample count honesty");
+        CHECK([dev supportsTextureSampleCount:8] == NO, "8x sample count unsupported");
         CHECK([(id)dev supportsTexture2DMultisampleArray] == expect4x, "2DMultisampleArray honesty");
 
         // 2. 3D-1: setDepthClipMode: forwarding + dedup + invalid refusal
