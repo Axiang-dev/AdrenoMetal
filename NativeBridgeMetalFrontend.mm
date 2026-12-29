@@ -26,6 +26,7 @@
 #include <pthread.h>
 #include <functional>
 #include <string>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -721,8 +722,46 @@ static bool logToStderr() {static bool on=getenv("NMB_LOG_STDERR")!=nullptr;retu
 static bool logGpuOn() {static const bool on=getenv("SHENG_LOG_GPU")!=nullptr;return on;}
 #define GLOG(...) do{if(logGpuOn()){NSString *glogText=[NSString stringWithFormat:__VA_ARGS__];\
  os_log(OS_LOG_DEFAULT,"%{public}s",glogText.UTF8String?:"?");}}while(0)
+static bool logTidOn() {static const bool on=getenv("NMB_LOG_TID")!=nullptr;return on;}
+// NMB_TRACE_FILE: lock-free per-thread trace to a file, one write(2) per line (no ObjC, no locks). A thread that dies in
+// CoreImage, or blocks in noteProblem behind gProblemLock or the stderr FILE lock, still leaves its Metal calls here.
+// Off unless the variable names a path.
+static int nbTraceFd() {
+ static int fd=[](){const char *p=getenv("NMB_TRACE_FILE");return p && *p?open(p,O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC|O_NOFOLLOW,0600):-1;}();
+ return fd;
+}
+static void nbTraceLine(const char *fmt,...) __attribute__((format(printf,1,2)));
+static void nbTraceLine(const char *fmt,...) {
+ const int fd=nbTraceFd();
+ if(fd<0)return;
+ uint64_t tid=0;pthread_threadid_np(nullptr,&tid);struct timespec ts{};clock_gettime(CLOCK_MONOTONIC,&ts);
+ char line[1400];int n=snprintf(line,sizeof line,"[%llu@%lld.%06ld] ",(unsigned long long)tid,(long long)ts.tv_sec,ts.tv_nsec/1000);
+ if(n<0)n=0;if((size_t)n>=sizeof line)n=(int)sizeof line-1;
+ va_list ap;va_start(ap,fmt);int m=vsnprintf(line+n,sizeof line-(size_t)n,fmt,ap);va_end(ap);
+ if(m<0)m=0;n+=(int)m;if((size_t)n>sizeof line-2)n=(int)sizeof line-2;line[n++]='\n';
+ ssize_t ignored=write(fd,line,(size_t)n);(void)ignored;
+}
+static void nbTraceSite(const char *what,void *ra) {
+ static std::mutex lock;static void *seen[64];static int count=0;static bool full=false;
+ bool fresh=false;
+ {std::lock_guard<std::mutex> g(lock);if(!full){fresh=true;for(int i=0;i<count;i++)if(seen[i]==ra){fresh=false;break;}if(fresh){if(count<64)seen[count++]=ra;else full=true;}}}
+ if(!fresh)return;
+ uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
+ Dl_info info{};dladdr(ra,&info);
+ fprintf(stderr,"TRACE[%llu] %s ra=%p %s+0x%lx %s+0x%lx\n",(unsigned long long)tid,what,ra,
+         info.dli_fname?info.dli_fname:"?",info.dli_fname?(unsigned long)((uintptr_t)ra-(uintptr_t)info.dli_fbase):0,
+         info.dli_sname?info.dli_sname:"?",info.dli_sname?(unsigned long)((uintptr_t)ra-(uintptr_t)info.dli_saddr):0);
+ nbTraceLine("TRACE %s ra=%p %s+0x%lx %s+0x%lx",what,ra,
+         info.dli_fname?info.dli_fname:"?",info.dli_fname?(unsigned long)((uintptr_t)ra-(uintptr_t)info.dli_fbase):0,
+         info.dli_sname?info.dli_sname:"?",info.dli_sname?(unsigned long)((uintptr_t)ra-(uintptr_t)info.dli_saddr):0);
+}
+#define NBTRACE(what) do{if(logTidOn())nbTraceSite(what,__builtin_return_address(0));}while(0)
 #define NBLOG(...) do{NSString *nbText=[NSString stringWithFormat:__VA_ARGS__];GLOG(@"%@",nbText);noteProblem(nbText);\
- if(logToStderr())fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");}while(0)
+ if(logToStderr()){if(logTidOn()){uint64_t nbTid=0;pthread_threadid_np(nullptr,&nbTid);struct timespec nbTs{};clock_gettime(CLOCK_MONOTONIC,&nbTs);fprintf(stderr,"%s[%llu@%lld.%03ld]: %.400s\n",getprogname(),(unsigned long long)nbTid,(long long)nbTs.tv_sec,(long)(nbTs.tv_nsec/1000000),nbText.UTF8String?:"?");}else fprintf(stderr,"%s: %.140s\n",getprogname(),nbText.UTF8String?:"?");}}while(0)
+// NMB_DIAG_USAGE: per-creation descriptor-vs-reported usage lines on the unified log (the Photo Booth black-preview hunt); off by default.
+static bool diagUsageOn() {static const bool on=getenv("NMB_DIAG_USAGE")!=nullptr;return on;}
+#define DIAGLOG(...) do{if(diagUsageOn()){NSString *dgText=[NSString stringWithFormat:__VA_ARGS__];\
+ os_log(OS_LOG_DEFAULT,"%{public}s",dgText.UTF8String?:"?");}}while(0)
 // The render server does not get past the loss of its GPU context: CoreAnimation keeps submitting to the dead context and
 // the display shows the surfaces it composed last until backboardd restarts (the hang's evidence is in the host's KGSL log
 // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
@@ -1223,13 +1262,15 @@ static NSString *compileArguments(MTLCompileOptions *options,NSString *source=ni
  if(options.optimizationLevel==MTLLibraryOptimizationLevelSize)[arguments addObject:@"-Os"];
  if(options) {
   const SEL visSel=sel_registerName("compileSymbolVisibility");
+  // MTLCompiler.framework request 13 takes "-fvisibility hidden" (space-separated); "-fvisibility=hidden"
+  // fails request 13 with "error: unknown argument: '-fvisibility=hidden'".
   if([options respondsToSelector:visSel] && ((NSInteger (*)(id,SEL))objc_msgSend)(options,visSel)==1)
-   [arguments addObject:@"-fvisibility=hidden"];
+   [arguments addObject:@"-fvisibility hidden"];
   const SEL undefSel=sel_registerName("allowReferencingUndefinedSymbols");
   if([options respondsToSelector:undefSel] && ((BOOL (*)(id,SEL))objc_msgSend)(options,undefSel)) {
    [arguments addObject:@"-Wl,-undefined,suppress"];
-   // The Metal driver warns that a -Wl input is unused during compilation; without this the warning
-   // becomes MTLLibraryErrorCompileWarning for source libraries.
+   // Suppress any unused-command-line-argument warning on -Wl during compilation so clean shaders
+   // do not surface a spurious MTLLibraryErrorCompileWarning; verified accepted on MTLCompiler req 13.
    [arguments addObject:@"-Wno-unused-command-line-argument"];
   }
   const SEL maxTgSel=sel_registerName("maxTotalThreadsPerThreadgroup");
@@ -1327,6 +1368,15 @@ static NSMethodSignature *missingSignature(id self,SEL selector) {
  {std::lock_guard<std::mutex> hold(lock);if(!seen.insert(key).second)return [NSMethodSignature signatureWithObjCTypes:"@@:"];}
  if(gMissing)gMissing(class_getName(object_getClass(self)),sel_getName(selector));
  noteProblem([NSString stringWithFormat:@"missing %s (answered nil)",key.c_str()]);
+ if(nbTraceFd()>=0) {
+  void *stack[12];
+  const int depth=backtrace(stack,12);
+  char **syms=backtrace_symbols(stack,depth);
+  std::string trace;
+  if(syms){for(int i=2;i<depth;i++){if(syms[i])trace+=syms[i];trace+="\n";}}
+  free(syms);
+  nbTraceLine("missing %s callers:\n%s",key.c_str(),trace.c_str());
+ }
  return [NSMethodSignature signatureWithObjCTypes:"@@:"];
 }
 // The objects declare their Metal protocols, so a selector they lack can come with the protocol's own signature: a void method takes
@@ -1338,6 +1388,15 @@ static void answerMissing(NSInvocation *invocation) {
  alignas(16) unsigned char zero[256]={};
  if(length<=sizeof zero)[invocation setReturnValue:zero];
 }
+// The same zero-fill forwarding net (NBObject's) as a macro: the reflection type objects CI walks
+// (structs, members, pointers, textures, arguments) answer unknown probes nil/0 with the caller logged
+// once, instead of throwing — gold's internal type objects answer only what reflection reads.
+#define NB_FORWARDING_TRIO \
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector { \
+ NSMethodSignature *signature=[super methodSignatureForSelector:selector]; \
+ return signature?signature:missingSignature(self,selector); \
+} \
+- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);}
 
 @interface NBObject : NSObject
 @property(atomic,copy) NSString *label;
@@ -2040,10 +2099,28 @@ static bool waitSchedSurfaceEnabled() {return waitSchedSurfaceMode()!=0;}
 static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
 }
-static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out,bool overSurface=false) {
  if(!d)return false;
  *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle),(uint64_t)d.allowGPUOptimizedContents};
+ // Apple fills a zero-usage descriptor with the full read/write/render/view set (0x17): over an IOSurface (or
+ // non-framebufferOnly drawable) regardless of storage (CVMetalTextureCache / CAMetalLayer hand Photo Booth its
+ // preview destination this way, Private included), and on plain descriptors for Shared (Private non-surface stays 0).
+ // Mirror both at creation time so the runtime/Vulkan image and NBTexture.usage agree on ShaderWrite;
+ // NMB_USAGE0_FILL=0 disables the zero-usage fill (leaving usage at 0).
+ static const bool fillZeroUsage=[] {
+  const char *value=getenv("NMB_USAGE0_FILL");
+  return !value || strcmp(value,"0")!=0;
+ }();
+ if(fillZeroUsage && out->usage==0 && !out->framebuffer_only) {
+  if(overSurface || out->is_drawable) {
+   out->usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView;
+  } else {
+   const MTLStorageMode mode=(MTLStorageMode)((d.resourceOptions&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);
+   if(mode==MTLStorageModeShared)
+    out->usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView;
+  }
+ }
  if(singleSample() && out->samples>1) {
   out->samples=1;
   if(out->type==MTLTextureType2DMultisample)out->type=MTLTextureType2D;
@@ -2088,13 +2165,7 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
 - (NSUInteger)mipmapLevelCount {return _descriptor.levels;}
 - (NSUInteger)sampleCount {return _descriptor.samples;}
 - (NSUInteger)arrayLength {return _descriptor.array_length;}
-- (MTLTextureUsage)usage {
- const MTLTextureUsage u=(MTLTextureUsage)_descriptor.usage;
- // MTLTextureUsageUnknown (0) means any use is permitted. CoreImage's CIRenderDestination requires the
- // ShaderWrite bit, which CoreAnimation/CAMetalLayer drawables report as 0 (framebufferOnly=NO).
- if(u==MTLTextureUsageUnknown)return MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget|MTLTextureUsagePixelFormatView;
- return u;
-}
+- (MTLTextureUsage)usage {return (MTLTextureUsage)_descriptor.usage;}
 - (MTLResourceOptions)resourceOptions {return (MTLResourceOptions)_descriptor.options;}
 - (MTLStorageMode)storageMode {return (MTLStorageMode)((_descriptor.options&MTLResourceStorageModeMask)>>MTLResourceStorageModeShift);}
 - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_descriptor.options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
@@ -2222,7 +2293,7 @@ static uint64_t flushSurfaces(NSMutableSet *surfaces) {
  return flushed;
 }
 static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
- NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor,surface))return nil;
  NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
@@ -2261,7 +2332,7 @@ static uint32_t surfaceSeed(const void *context) {
 }
 // A texture over a two-plane surface: the bridge converts two-plane YCbCr planes on GPU from the surface's own layout.
 static NBTexture *textureOnSurface(NBBuffer *buffer,MTLTextureDescriptor *d,IOSurfaceRef surface,NSUInteger plane,NSUInteger offset,NSUInteger row) {
- NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+ NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor,true))return nil;
  const uint64_t base=(uintptr_t)IOSurfaceGetBaseAddress(surface),chroma=(uintptr_t)IOSurfaceGetBaseAddressOfPlane(surface,1);
  uint64_t chromaOffset=chroma>=base?chroma-base:0,chromaRow=IOSurfaceGetBytesPerRowOfPlane(surface,1);
  size_t computed[4];   // myron: a 'b3a8' surface without plane rows
@@ -2320,10 +2391,13 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
 @property(nonatomic) size_t length;
 @property(nonatomic,copy) NSString *sourceText;  // M32-1: MSL source retained by newLibraryWithSource: for Tier-3 signature reflection
 @property(nonatomic) BOOL sourceCiHalfColor;     // M33-1: _CI_HALF_COLOR_ active in compile options
+@property(nonatomic) MTLLibraryType libraryTypeValue;
+@property(nonatomic,copy) NSString *installNameValue;
 @property(nonatomic,strong) id appleReflectionLibrary;
 @property(nonatomic) BOOL appleReflectionLibraryResolved;
 - (id<MTLFunction>)nb_newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values zeroRest:(BOOL)zeroRest
                                     error:(NSError **)error;
+- (MTLFunctionReflection *)reflectionForFunctionWithName:(NSString *)name API_AVAILABLE(macos(26.0), ios(26.0));
 @end
 @interface NBFunction : NBObject
 @property(nonatomic) NmbFunction *handle;
@@ -2491,6 +2565,22 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
  }
  return nbError(detail);
 }
+static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what);
+static NSArray *reflectionArguments(NSArray *bindings);
+// M34: a function's reflection, as -[MTLLibrary reflectionForFunctionWithName:] answers it (macOS/iOS 26+). CoreImage's
+// CIKernelReflection reads it on source-compiled CI-Code kernels before it builds a program's arguments; the host's own
+// Metal answers a non-nil reflection (one binding per declared argument for a kernel, an empty set for a visible
+// function), measured on an M4.
+API_AVAILABLE(macos(26.0), ios(26.0))
+@interface NBFunctionReflection : MTLFunctionReflection
+@property(nonatomic,strong) NSArray *bindingList;
+@property(nonatomic,copy) NSString *annotation;
+@end
+@implementation NBFunctionReflection
+- (NSArray *)bindings {return _bindingList;}
+- (NSString *)userAnnotation {return _annotation;}
+NB_FORWARDING_TRIO
+@end
 @implementation NBLibrary
 - (void)dealloc {DetailSpan timing(9,(uintptr_t)_handle);nmb_library_release(_handle);}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values error:(NSError **)error {
@@ -2550,7 +2640,8 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
  handler(function,error);
 }
-- (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
+- (MTLLibraryType)type {return _libraryTypeValue;}
+- (NSString *)installName {return _installNameValue;}
 // A specialized name is the exported link symbol; sourceName keeps library lookup exact.
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)error {
  if(!d.name){if(error)*error=nbError(@"a function name is required");return nil;}
@@ -2572,11 +2663,46 @@ static NSError *functionLookupError(NBLibrary *library, NSString *name, NSString
  if(handler)handler(function,error);
 }
 - (NSArray<NSString *> *)functionNames {
+ // Apple's Metal names only a library's own functions: a CI kernel library's extern declarations (TYPE 5, ci_stdlib's
+ // 232 kernels — see the ciKernelFunction comment above) are reached through newFunctionWithName:/externFunctionNames,
+ // and functionNames is empty for them (measured: Apple answers 0 names for ci_stdlib on an M4, macOS 27).
  NSMutableArray *names=[NSMutableArray array];
+ if(forEachLibraryEntry(self,[&](const std::string &entry,int type) {
+  if(type!=5 && !entry.empty())if(NSString *name=@(entry.c_str()))[names addObject:name];
+  return true;
+ }))return names;
+ [names removeAllObjects];
  for(uint32_t i=0,n=nmb_library_function_count(_handle);i<n;i++) {
-  char name[256];nmb_library_function_name(_handle,i,name,sizeof name);[names addObject:[NSString stringWithUTF8String:name]];
+  char name[256];nmb_library_function_name(_handle,i,name,sizeof name);
+  if(NSString *s=[NSString stringWithUTF8String:name])[names addObject:s];
  }
  return names;
+}
+// M34: -[MTLLibrary reflectionForFunctionWithName:] (macOS/iOS 26+): backed by the Rust bridge's
+// nmb_library_reflection so both host and target answer the function's bindings (one per declared
+// argument for a kernel, an empty set for a visible function) and nil where Metal answers nil.
+- (MTLFunctionReflection *)reflectionForFunctionWithName:(NSString *)name {
+ NBTRACE("reflectionForFunctionWithName");
+ nbTraceLine("lib.reflection enter %s lib=%p",name.UTF8String?:"?",(void*)_handle);
+ if(!_handle || !name.length){nbTraceLine("lib.reflection nil %s",name.UTF8String?:"?");return nil;}
+ NmbReflection *reflection=nmb_library_reflection(_handle,name.UTF8String);
+ if(!reflection) {
+  const char *err=nmb_last_error();
+  if(err && *err) {
+   NSError *lookupErr=functionLookupError(self,name,[NSString stringWithFormat:@"function reflection: %@",lastError()]);
+   if(!(lookupErr.domain==MTLLibraryErrorDomain && lookupErr.code==MTLLibraryErrorFunctionNotFound))
+    NBLOG(@"native-metal: function reflection refused: %@ name=%@",lastError(),name);
+  }
+  nbTraceLine("lib.reflection nil %s",name.UTF8String?:"?");
+  return nil;
+ }
+ NSDictionary *json=reflectionJSON(reflection,"function reflection");
+ if(!json){nbTraceLine("lib.reflection jsonnil %s",name.UTF8String?:"?");return nil;}
+ NBFunctionReflection *answer=[NBFunctionReflection new];
+ answer.bindingList=reflectionArguments(json[@"bindings"]);
+ answer.annotation=[json[@"userAnnotation"] isKindOfClass:[NSString class]]?json[@"userAnnotation"]:nil;
+ nbTraceLine("lib.reflection ok %s bindings=%lu annotation=%s",name.UTF8String?:"?",(unsigned long)answer.bindingList.count,answer.annotation?"yes":"no");
+ return answer;
 }
 - (NSArray<NSString *> *)nb_primeFunctionNames {
  NSMutableArray<NSString *> *names=[NSMutableArray array];
@@ -6265,6 +6391,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
 - (MTLTextureType)textureType {return (MTLTextureType)reflectionValue(_json,@"textureType");}
 - (MTLBindingAccess)access {return (MTLBindingAccess)reflectionValue(_json,@"access");}
 - (BOOL)isDepthTexture {return [_json[@"depth"] boolValue];}
+NB_FORWARDING_TRIO
 @end
 @interface NBPointerType : MTLPointerType
 @property(nonatomic,strong) NSDictionary *json;
@@ -6278,6 +6405,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
 - (BOOL)elementIsArgumentBuffer {return [_json[@"argumentBuffer"] boolValue];}
 - (MTLStructType *)elementStructType {return (MTLStructType *)reflectionStruct(_json[@"struct"]);}
 - (MTLArrayType *)elementArrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
+NB_FORWARDING_TRIO
 @end
 @interface NBArrayType : MTLArrayType
 @property(nonatomic,strong) NSDictionary *json;
@@ -6292,6 +6420,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
 - (MTLArrayType *)elementArrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
 - (MTLPointerType *)elementPointerType {return (MTLPointerType *)reflectionPointer(_json[@"pointer"]);}
 - (MTLTextureReferenceType *)elementTextureReferenceType {return (MTLTextureReferenceType *)reflectionTexture(_json[@"texture"]);}
+NB_FORWARDING_TRIO
 @end
 @interface NBStructMember : MTLStructMember
 @property(nonatomic,strong) NSDictionary *json;
@@ -6305,6 +6434,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
 - (MTLArrayType *)arrayType {return (MTLArrayType *)reflectionArray(_json[@"array"]);}
 - (MTLPointerType *)pointerType {return (MTLPointerType *)reflectionPointer(_json[@"pointer"]);}
 - (MTLTextureReferenceType *)textureReferenceType {return (MTLTextureReferenceType *)reflectionTexture(_json[@"texture"]);}
+NB_FORWARDING_TRIO
 @end
 @interface NBStructType : MTLStructType
 @property(nonatomic,strong) NSArray *memberList;
@@ -6318,12 +6448,13 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json);
  for(NBStructMember *member in _memberList)if([member.name isEqualToString:name])return member;
  return nil;
 }
+NB_FORWARDING_TRIO
 @end
 static NBStructType *reflectionStruct(NSDictionary *json) {
  if(![json isKindOfClass:[NSDictionary class]])return nil;
  NSMutableArray *members=[NSMutableArray array];
  for(NSDictionary *m in json[@"members"]){NBStructMember *member=[NBStructMember new];member.json=m;[members addObject:member];}
- NBStructType *type=[NBStructType new];type.memberList=members;return type;
+ NBStructType *type=[NBStructType new];type.memberList=members;type.typeNameValue=json[@"typeName"];return type;
 }
 static NBArrayType *reflectionArray(NSDictionary *json) {
  if(![json isKindOfClass:[NSDictionary class]])return nil;
@@ -6356,8 +6487,10 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json) {
 - (NSUInteger)bufferDataSize {return reflectionValue(_json[@"buffer"],@"size");}
 - (MTLDataType)bufferDataType {return (MTLDataType)reflectionValue(_json[@"buffer"],@"dataType");}
 - (MTLStructType *)bufferStructType {
- if(!_madeStruct)_madeStruct=reflectionStruct(_json[@"buffer"][@"struct"]);
- return _madeStruct;
+ @synchronized(self) {
+  if(!_madeStruct)_madeStruct=reflectionStruct(_json[@"buffer"][@"struct"]);
+  return _madeStruct;
+ }
 }
 - (MTLPointerType *)bufferPointerType {return (MTLPointerType *)reflectionPointer(_json[@"buffer"][@"pointer"]);}
 - (NSUInteger)threadgroupMemoryAlignment {return reflectionValue(_json[@"threadgroup"],@"alignment");}
@@ -6367,6 +6500,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json) {
 - (BOOL)isDepthTexture {return [_json[@"texture"][@"depth"] boolValue];}
 - (NSUInteger)arrayLength {return _json[@"texture"]?reflectionValue(_json[@"texture"],@"arrayLength"):1;}
 - (NSString *)description {return [NSString stringWithFormat:@"<NBArgument %@ type %lu index %lu>",self.name,(unsigned long)self.type,(unsigned long)self.index];}
+NB_FORWARDING_TRIO
 @end
 @interface NBRenderPipelineReflection : MTLRenderPipelineReflection
 @property(nonatomic,strong) NSArray *vertexList,*fragmentList;
@@ -6390,7 +6524,7 @@ static NBTextureReferenceType *reflectionTexture(NSDictionary *json) {
 @end
 // The runtime's JSON as objects (nil, with the reason logged, for a refusal).
 static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what) {
- if(!reflection){NBLOG(@"native-metal: %s reflection refused: %@",what,lastError());return nil;}
+ if(!reflection){const char *err=nmb_last_error();if(err&&*err){NBLOG(@"native-metal: %s reflection refused: %@",what,lastError());}return nil;}
  const char *text=nmb_reflection_json(reflection);
  NSData *data=text?[NSData dataWithBytes:text length:strlen(text)]:nil;
  NSDictionary *json=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
@@ -6430,6 +6564,7 @@ static id computeReflection(const NmbComputePipelineDescriptor *p) {
 @implementation NBDataType
 - (MTLDataType)dataType {return _dataTypeValue;}
 - (NSString *)typeName {return _typeNameValue;}
+NB_FORWARDING_TRIO
 @end
 @implementation NBTextureReferenceType (NBTypeNameSPI)
 - (NSString *)typeName {return self.json[@"typeName"];}
@@ -6448,8 +6583,16 @@ static id computeReflection(const NmbComputePipelineDescriptor *p) {
  if(self.explicitDataTypeDescription)return self.explicitDataTypeDescription;
  if(MTLStructType *st=self.bufferStructType)return st;
  if(MTLPointerType *pt=self.bufferPointerType)return pt;
+ const NSUInteger explicitDt=reflectionValue(self.json,@"dataType");
+ if(explicitDt==MTLDataTypeStruct) {
+  @synchronized(self) {
+   if(!self.madeStruct)self.madeStruct=reflectionStruct(self.json[@"struct"]);
+   return self.madeStruct;
+  }
+ }
  NBDataType *dt=[NBDataType new];
- dt.dataTypeValue=(self.type==MTLArgumentTypeBuffer)?self.bufferDataType:
+ dt.dataTypeValue=explicitDt?(MTLDataType)explicitDt:
+                  (self.type==MTLArgumentTypeBuffer)?self.bufferDataType:
                   (self.type==MTLArgumentTypeTexture)?MTLDataTypeTexture:
                   (self.type==MTLArgumentTypeSampler)?MTLDataTypeSampler:MTLDataTypeNone;
  dt.typeNameValue=self.json[@"typeName"];
@@ -6566,21 +6709,63 @@ static MTLType *nbMakeReturnTypeFromParsed(const M32ParsedSignature &sig) {
  if(!sig.returnTypeName.empty())dt.typeNameValue=[NSString stringWithUTF8String:sig.returnTypeName.c_str()];
  return dt;
 }
+// M36: gold CoreImage struct layouts (measured on real M4, macOS 27):
+// coreimage::Sampler {t: texture2d(Float/Half, RO), s: sampler, m: pointer(Float4x4, align 16, size 64), dc: float2}
+// coreimage::Destination {c: float2}. CI's CIKernelReflection::reflect inspects both typeName and members.
+static NSDictionary *nbCiStructJson(const std::string &structTypeName) {
+ if(structTypeName=="coreimage::sampler" || structTypeName=="coreimage::Sampler" ||
+    structTypeName=="coreimage::sampler_h" || structTypeName=="coreimage::Sampler_h") {
+  const bool half=(structTypeName=="coreimage::sampler_h" || structTypeName=="coreimage::Sampler_h");
+  return @{
+   @"typeName":half?@"coreimage::Sampler_h":@"coreimage::Sampler",
+   @"members":@[
+    @{@"name":@"t",@"offset":@0,@"dataType":@((NSUInteger)MTLDataTypeTexture),@"argumentIndex":@0,
+      @"texture":@{@"dataType":@((NSUInteger)(half?MTLDataTypeHalf:MTLDataTypeFloat)),@"textureType":@((NSUInteger)MTLTextureType2D),@"access":@0,@"depth":@0}},
+    @{@"name":@"s",@"offset":@8,@"dataType":@((NSUInteger)MTLDataTypeSampler),@"argumentIndex":@0},
+    @{@"name":@"m",@"offset":@16,@"dataType":@((NSUInteger)MTLDataTypePointer),@"argumentIndex":@0,
+      @"pointer":@{@"elementType":@((NSUInteger)MTLDataTypeFloat4x4),@"access":@0,@"alignment":@16,@"size":@64}},
+    @{@"name":@"dc",@"offset":@24,@"dataType":@((NSUInteger)MTLDataTypeFloat2),@"argumentIndex":@0}
+   ]
+  };
+ }
+ if(structTypeName=="coreimage::destination" || structTypeName=="coreimage::Destination" ||
+    structTypeName=="coreimage::priv::destination" || structTypeName=="coreimage::priv::destination_h" ||
+    structTypeName=="coreimage::group::destination" || structTypeName=="coreimage::group::destination_h") {
+  NSString *tn=(structTypeName=="coreimage::destination" || structTypeName=="coreimage::Destination")
+      ?@"coreimage::Destination":[NSString stringWithUTF8String:structTypeName.c_str()];
+  return @{
+   @"typeName":tn,
+   @"members":@[
+    @{@"name":@"c",@"offset":@0,@"dataType":@((NSUInteger)MTLDataTypeFloat2),@"argumentIndex":@0}
+   ]
+  };
+ }
+ return nil;
+}
 static NSArray *nbMakeArgumentsFromParsed(const M32ParsedSignature &sig) {
  if(!sig.found)return nil;
  NSMutableArray *arr=[NSMutableArray arrayWithCapacity:sig.params.size()];
  for(const M32ParsedParam &p:sig.params) {
   NBArgument *arg=[NBArgument new];
   NSString *pName=[NSString stringWithUTF8String:p.name.c_str()]?:@"";
+  NSDictionary *ciStruct=!p.structTypeName.empty()?nbCiStructJson(p.structTypeName):nil;
+  // Gold MTLBindingInternal.type on real M4: 29 for coreimage::Sampler / coreimage::Destination structs,
+  // 18 for value/scalar/vector parameters.
+  const NSUInteger argType=ciStruct?29u:(NSUInteger)p.argType;
   NSMutableDictionary *j=[NSMutableDictionary dictionaryWithDictionary:@{
    @"name":pName,
-   @"type":@(p.argType),
+   @"type":@(argType),
    @"access":@(MTLArgumentAccessReadOnly),
    @"index":@(p.index),
    @"used":@YES,
    @"argument":@YES,
+   @"dataType":@(p.dataType),
   }];
-  if(!p.structTypeName.empty()) {
+  if(ciStruct) {
+   j[@"typeName"]=ciStruct[@"typeName"];
+   j[@"struct"]=ciStruct;
+   arg.explicitDataTypeDescription=reflectionStruct(ciStruct);
+  } else if(!p.structTypeName.empty()) {
    NSString *tn=[NSString stringWithUTF8String:p.structTypeName.c_str()];
    if(tn)j[@"typeName"]=tn;
    NBStructType *st=[NBStructType new];
@@ -6597,29 +6782,13 @@ static NSArray *nbMakeArgumentsFromParsed(const M32ParsedSignature &sig) {
  }
  return arr;
 }
-@implementation NBLibrary (NBFunctionReflection)
-- (id)reflectionForFunctionWithName:(NSString *)name {
- if(!name.length)return nil;
- id appleLib=appleReflectionLibraryFor(self);
- const SEL reflSel=sel_registerName("reflectionForFunctionWithName:");
- if(!appleLib || ![appleLib respondsToSelector:reflSel])return nil;
- __block id refl=nil;
- onLargeStack(^{
-  @try {
-   refl=((id (*)(id,SEL,NSString *))objc_msgSend)(appleLib,reflSel,name);
-  } @catch(NSException *e) {
-   (void)e;
-   refl=nil;
-  }
- });
- return refl;
-}
-@end
 @implementation NBFunction (NBFunctionReflection)
 - (MTLType *)returnType {
+ NBTRACE("returnType");
  @synchronized(self) {
   if(self.returnTypeResolved)return self.cachedReturnType;
   self.returnTypeResolved=YES;
+  nbTraceLine("fn.returnType %s handle=%p lib=%p srcLen=%lu",self.name.UTF8String?:"?",(void*)self.handle,(__bridge void *)self.library,(unsigned long)self.library.sourceText.length);
   // Tier 1: Apple _MTLLibrary reflectionForFunctionWithName: (works for Visible/Stitchable == 5)
   if(id refl=appleFunctionReflectionFor(self)) {
    if([refl respondsToSelector:sel_registerName("returnType")]) {
@@ -6656,13 +6825,15 @@ static NSArray *nbMakeArgumentsFromParsed(const M32ParsedSignature &sig) {
         self.library.sourceText.UTF8String,lookupName.UTF8String,
         (uint32_t)self.functionType,(bool)self.library.sourceCiHalfColor);
     if(MTLType *parsed=nbMakeReturnTypeFromParsed(sig)) {
+     nbTraceLine("fn.returnType %s -> tier3 dt=%lu",lookupName.UTF8String,(unsigned long)parsed.dataType);
      self.cachedReturnType=parsed;
      return parsed;
     }
    }
   }
-  // Tier 4: Fail-closed fallback for unresolved Visible/Extern functions (prevents CoreImage
-  // 0x19e01b780 from accepting MTLDataTypeNone(0) with empty arguments and crashing 0x19e01d12c).
+  // Tier 4: Fail-closed fallback for unresolved Visible/Extern functions: 0xffff (M31-2/M35) makes
+  // CIKernelReflection::parse return false cleanly so CoreImage falls back to its CIKL string reflection
+  // instead of accepting MTLDataTypeNone(0) with empty arguments and trapping in consolidate().
   NBDataType *fallback=[NBDataType new];
   if(self.functionType==MTLFunctionTypeVisible || self.functionType==(MTLFunctionType)4) {
    static std::atomic<int> gM33UnresolvedLog{0};
@@ -6672,7 +6843,7 @@ static NSArray *nbMakeArgumentsFromParsed(const M32ParsedSignature &sig) {
           self.library.sourceText.length>0?1:0,(unsigned long)self.library.sourceText.length,
           self.library.appleReflectionLibrary?1:0);
    }
-   fallback.dataTypeValue=MTLDataTypeStruct;
+   fallback.dataTypeValue=(MTLDataType)0xffff;
   } else {
    fallback.dataTypeValue=MTLDataTypeNone;
   }
@@ -6926,6 +7097,9 @@ static char dvmMemoryReleaseKey;
   if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  }
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ DIAGLOG(@"native-metal: diag heap desc usage %#llx fmt %lu storage %lu -> reported %#llx %llux%llu",
+         (unsigned long long)d.usage,(unsigned long)d.pixelFormat,(unsigned long)d.storageMode,
+         (unsigned long long)texture.usage,(unsigned long long)descriptor.width,(unsigned long long)descriptor.height);
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
  texture.parentHeap=(id<MTLHeap>)self;texture.heapOffset=offset==UINT64_MAX?0:offset;return (id<MTLTexture>)texture;
 }
@@ -7243,6 +7417,9 @@ static void fillBaseLimits(id device);
         (unsigned long long)descriptor.usage,(unsigned long long)descriptor.options,handle?"made":"REFUSED");
  if(!handle){NBLOG(@"native-metal: texture (fmt %lu %lux%lu, %lu levels) refused: %@",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.mipmapLevelCount,lastError());return nil;}
  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+ DIAGLOG(@"native-metal: diag plain desc usage %#llx fmt %lu storage %lu -> reported %#llx %llux%llu",
+         (unsigned long long)d.usage,(unsigned long)d.pixelFormat,(unsigned long)d.storageMode,
+         (unsigned long long)texture.usage,(unsigned long long)descriptor.width,(unsigned long long)descriptor.height);
  if(isPvrtc(d.pixelFormat))texture.pvrtc=(uint32_t)d.pixelFormat;
  return (id<MTLTexture>)texture;
 }
@@ -7275,6 +7452,9 @@ static void fillBaseLimits(id device);
  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer){refuseSurface(4,surface,d,plane,start-(uintptr_t)base,row);return nil;}
  NBTexture *texture=planes>=2?textureOnSurface(buffer,d,surface,plane,start-(uintptr_t)base,row):textureOnBuffer(buffer,d,start-(uintptr_t)base,row,true);
  if(!texture){refuseSurface(5,surface,d,plane,start-(uintptr_t)base,row);return nil;}
+ DIAGLOG(@"native-metal: diag surface planes %lu plane %lu desc usage %#llx fmt %lu -> reported %#llx %llux%llu %s",
+         (unsigned long)planes,(unsigned long)plane,(unsigned long long)d.usage,(unsigned long)d.pixelFormat,
+         (unsigned long long)texture.usage,(unsigned long long)d.width,(unsigned long long)d.height,planes>=2?"onSurface":"onBuffer");
  if(gLogTextures)logTexture("iosurface",d,surface,plane,base,start-(uintptr_t)base,row,texture!=nil);
  if(gPhase1) {
   const MTLTextureUsage u=d.usage;
@@ -7337,16 +7517,52 @@ static void reportUnreadableLibrary(NSString *path) {
  return [(id<MTLDevice>)self newLibraryWithURL:url error:error];
 }
 - (id<MTLLibrary>)newDefaultLibrary {return [(id<MTLDevice>)self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];}
+// M33: Core Image gates its stitchable CI-Code kernels (Photo Booth's effects, CIKernel's
+// kernelsWithMetalString) on the device answering supportsDynamicLibraries, and the base _MTLDevice answers
+// 0 for this device (no Apple GPU driver behind it). NMB_SUPPORTS_DYNAMIC_LIBRARIES=0 opts back out.
+static bool supportsDynamicLibrariesEnabled() {
+ static const bool enabled=[]{
+  const char *v=getenv("NMB_SUPPORTS_DYNAMIC_LIBRARIES");
+  return !v || strcmp(v,"0")!=0;
+ }();
+ return enabled;
+}
+- (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+ (void)library;
+ if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorUnsupported
+                                 userInfo:@{NSLocalizedDescriptionKey:@"MTLDynamicLibrary objects are not supported"}];
+ return nil;
+}
+- (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+ (void)url;
+ if(error)*error=[NSError errorWithDomain:MTLDynamicLibraryDomain code:MTLDynamicLibraryErrorUnsupported
+                                 userInfo:@{NSLocalizedDescriptionKey:@"MTLDynamicLibrary objects are not supported"}];
+ return nil;
+}
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+ nbTraceLine("dev.newLibSource enter len=%lu type=%ld",(unsigned long)source.length,(long)(options?options.libraryType:-1));
  if(!source){if(error)*error=nbError(@"no source");return nil;}
- if(options && options.libraryType==MTLLibraryTypeDynamic) {
-  if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
-                                  userInfo:@{NSLocalizedDescriptionKey:@"dynamic libraries are not supported"}];
-  return nil;
+ // M32: Core Image compiles its CI Code kernels (Photo Booth's effects, cameracaptured PortraitFilters) as dynamic
+ // libraries, each with an install name; Metal's own rule is that compilation fails when the name is missing.
+ // The backend compiles the source the same way and hands back a working library, so answer the type instead of
+ // refusing it when supportsDynamicLibrariesEnabled() and installName is provided.
+ const bool isDynamic=(options && options.libraryType==MTLLibraryTypeDynamic);
+ if(isDynamic) {
+  if(!supportsDynamicLibrariesEnabled()) {
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+                                   userInfo:@{NSLocalizedDescriptionKey:@"dynamic libraries are not supported"}];
+   return nil;
+  }
+  if(!options.installName.length) {
+   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported
+                                   userInfo:@{NSLocalizedDescriptionKey:@"options.installName cannot be nil or empty when options.libraryType is MTLLibraryTypeDynamic."}];
+   return nil;
+  }
  }
  NSString *warnings=nil,*failure=nil;
  NSString *compArgs=compileArguments(options,source);
  NSData *metallib=compileMetalSource(source,compArgs,&warnings,&failure);
+ nbTraceLine("dev.newLibSource compiled metallib=%s len=%lu",metallib?"yes":"no",(unsigned long)metallib.length);
  if(!metallib) {
   NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
@@ -7358,6 +7574,10 @@ static void reportUnreadableLibrary(NSString *path) {
   NBLibrary *nbLib=(NBLibrary *)library;
   nbLib.sourceText=source;
   nbLib.sourceCiHalfColor=m33HasCiHalfColorFlag(compArgs.UTF8String)?YES:NO;
+  if(isDynamic) {
+   nbLib.libraryTypeValue=MTLLibraryTypeDynamic;
+   nbLib.installNameValue=options.installName;
+  }
  }
  // As Metal does: a library compiled with warnings comes with them as a CompileWarning error.
  if(library && warnings.length && error)
@@ -7833,6 +8053,11 @@ static void installAnswers(Class cls) {
   case NMB_ANSWER_COUNT_ARG: class_addMethod(cls,sel,(IMP)countArgAnswer,"Q24@0:8Q16");break;
   case NMB_ANSWER_FLAG_ARG: class_addMethod(cls,sel,(IMP)flagArgAnswer,"B24@0:8Q16");break;
   }
+ }
+ {
+  SEL dyn=sel_registerName("supportsDynamicLibraries");
+  gAnswers[dyn]=supportsDynamicLibrariesEnabled()?1:0;
+  class_addMethod(cls,dyn,(IMP)flagAnswer,"B16@0:8");
  }
  if(Method family=class_getInstanceMethod(cls,@selector(supportsFamily:))) {
   gFamilyAnswer=(BOOL (*)(id,SEL,NSUInteger))method_getImplementation(family);

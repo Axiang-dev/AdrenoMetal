@@ -364,6 +364,9 @@ void nmb_render_pipeline_release(NmbRenderPipeline *);
 typedef struct NmbReflection NmbReflection;
 NmbReflection *nmb_render_pipeline_reflection(const struct NmbRenderPipelineDescriptor *);
 NmbReflection *nmb_compute_pipeline_reflection(const struct NmbComputePipelineDescriptor *);
+// A function's reflection, as -[MTLLibrary reflectionForFunctionWithName:] answers it: {"bindings":[...]} with an optional
+// "userAnnotation"; null where Metal answers nil (a metallib function without the reflection tag).
+NmbReflection *nmb_library_reflection(const NmbLibrary *, const char *);
 const char *nmb_reflection_json(const NmbReflection *);
 void nmb_reflection_release(NmbReflection *);
 

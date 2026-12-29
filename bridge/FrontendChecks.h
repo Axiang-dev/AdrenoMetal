@@ -5,11 +5,12 @@
 // second surface (the composition shape); 5 a compute kernel reading and writing textures; 6 completion handler order; 7 an encoder refusal
 // failing its command buffer; 8 the target's QuartzCore library (when a path is given); 9 function constants (when that fixture is given);
 // 10 a shared event ordering two queues (GPU wait, GPU signal, CPU signal, listener notification) and a fence between two encoders;
-// 11 heaps (automatic and placement), a visibility result buffer and setDepthBias.
+// 11 heaps (automatic and placement), a visibility result buffer and setDepthBias; 12 a zero-usage descriptor fill (Apple's 0x17 on shared storage); 13 a source-compiled library's function reflection (the bindings CoreImage's CIKernelReflection reads).
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
+#include <objc/message.h>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -448,6 +449,105 @@ static void run(id<MTLDevice> device, id<MTLLibrary> library, id<MTLLibrary> fcL
                 [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                 [e endEncoding];
                 if (finish(cb, "visibility result")) CHECK(*(const uint64_t *)visible.contents != 0, "visibility result stayed 0 for a visible quad");
+            }
+        }
+        step(r, 0x660c);
+        // 12. a zero-usage descriptor: Apple fills the full read/write/render/view set on shared storage (0x17, measured on an M4:
+        // CVMetalTextureCache and Core Image's intermediates ask for 0 and get ShaderWrite back) while Private stays 0; the frontend
+        // mirrors it so every creation path reports ShaderWrite. Red->Green: before the fill a shared zero-usage texture reported 0
+        // (Core Image found no ShaderWrite and rendered black); after it, 0x17.
+        {
+            MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+            zd.usage = MTLTextureUsageUnknown;
+            zd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> zero = [device newTextureWithDescriptor:zd];
+            CHECK(zero, "zero-usage shared texture");
+            if (zero) CHECK(zero.usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView),
+                            "zero-usage shared fill: got %#lx", (unsigned long)zero.usage);
+            MTLTextureDescriptor *zp = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+            zp.usage = MTLTextureUsageUnknown;
+            zp.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> zeroP = [device newTextureWithDescriptor:zp];
+            CHECK(zeroP, "zero-usage private texture");
+            if (zeroP) CHECK(zeroP.usage == MTLTextureUsageUnknown, "zero-usage private stays 0: got %#lx", (unsigned long)zeroP.usage);
+            if (layer) {
+                MTLTextureDescriptor *zs = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:IOSurfaceGetWidth(layer) height:IOSurfaceGetHeight(layer) mipmapped:NO];
+                zs.usage = MTLTextureUsageUnknown;
+                zs.storageMode = MTLStorageModePrivate;
+                id<MTLTexture> zeroS = [device newTextureWithDescriptor:zs iosurface:layer plane:0];
+                CHECK(zeroS, "zero-usage iosurface private texture");
+                if (zeroS) CHECK(zeroS.usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView),
+                                 "zero-usage iosurface private fill: got %#lx", (unsigned long)zeroS.usage);
+            }
+            MTLTextureDescriptor *zfb = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+            zfb.usage = MTLTextureUsageUnknown;
+            zfb.storageMode = MTLStorageModeShared;
+            if ([zfb respondsToSelector:sel_registerName("setFramebufferOnly:")]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(zfb, sel_registerName("setFramebufferOnly:"), YES);
+                id<MTLTexture> zeroFb = [device newTextureWithDescriptor:zfb];
+                CHECK(zeroFb, "zero-usage framebufferOnly shared texture");
+                if (zeroFb) CHECK(zeroFb.usage == MTLTextureUsageUnknown, "zero-usage framebufferOnly stays 0: got %#lx", (unsigned long)zeroFb.usage);
+            }
+        }
+        step(r, 0x660d);
+        // 13. function reflection: -[MTLLibrary reflectionForFunctionWithName:] on a source-compiled library, the selector
+        // CoreImage's CIKernelReflection reads before it builds a program's arguments. Expected from the host's own Metal
+        // (measured on an M4, macOS 27): the selector answered; a kernel's reflection carries one binding per declared
+        // argument (five here); a [[visible]] helper's is non-nil and empty; an absent name answers nil cleanly.
+        {
+            NSError *error = nil;
+            id<MTLLibrary> source = [device newLibraryWithSource:
+                @"#include <metal_stdlib>\nusing namespace metal;\n"
+                "kernel void opdTruth(texture2d<float, access::sample> img [[texture(0)]],\n"
+                "                     sampler imgSampler [[sampler(0)]],\n"
+                "                     constant float2 &center [[buffer(0)]],\n"
+                "                     constant float &factor [[buffer(1)]],\n"
+                "                     texture2d<float, access::write> dst [[texture(1)]])\n"
+                "{\n    dst.write(img.sample(imgSampler, center + float2(factor)), uint2(0));\n}\n"
+                "[[visible]] float4 opdBody(float4 tint)\n{\n    return tint * 2.0;\n}\n"
+                "kernel void opdWrap(texture2d<float, access::sample> img [[texture(0)]],\n"
+                "                    sampler imgSampler [[sampler(0)]],\n"
+                "                    constant float2 &center [[buffer(0)]],\n"
+                "                    constant float &factor [[buffer(1)]],\n"
+                "                    texture2d<float, access::write> dst [[texture(1)]])\n"
+                "{\n    dst.write(opdBody(float4(center.x, center.y, factor, 1.0)), uint2(0));\n}\n"
+                options:nil error:&error];
+            CHECK(source, "source library: %s", error.localizedDescription.UTF8String ?: "");
+            if (source) {
+                // The reflection API is macOS/iOS 26 while the deployment target is older: gate on
+                // availability (no -Wunguarded-availability-new noise); the runtime check below still
+                // guards older hosts. Device (iPadOS 27) and host (macOS 26+) satisfy it at runtime.
+                if (@available(macOS 26, iOS 26, *)) {
+                    CHECK([source respondsToSelector:@selector(reflectionForFunctionWithName:)], "library answers reflectionForFunctionWithName:");
+                    if ([source respondsToSelector:@selector(reflectionForFunctionWithName:)]) {
+                        MTLFunctionReflection *kernelReflection = [source reflectionForFunctionWithName:@"opdTruth"];
+                        MTLFunctionReflection *visibleReflection = [source reflectionForFunctionWithName:@"opdBody"];
+                        MTLFunctionReflection *missingReflection = [source reflectionForFunctionWithName:@"opdMissing"];
+                        CHECK(kernelReflection, "kernel reflection");
+                        CHECK(visibleReflection, "visible reflection");
+                        CHECK(!missingReflection, "missing function reflection is nil");
+                        if (kernelReflection) CHECK(kernelReflection.bindings.count == 5, "kernel reflection bindings %lu", (unsigned long)kernelReflection.bindings.count);
+                        if (visibleReflection) CHECK(visibleReflection.bindings.count == 0, "visible reflection bindings %lu", (unsigned long)visibleReflection.bindings.count);
+                    }
+                }
+            }
+            // M32: dynamic library source compilation requires a non-empty installName and preserves type/installName.
+            MTLCompileOptions *dynMissing = [MTLCompileOptions new];
+            dynMissing.libraryType = MTLLibraryTypeDynamic;
+            NSError *dynErr = nil;
+            id<MTLLibrary> badDyn = [device newLibraryWithSource:@"#include <metal_stdlib>\n[[visible]] float4 opdDyn(float4 c){return c;}\n" options:dynMissing error:&dynErr];
+            CHECK(!badDyn && dynErr, "dynamic library without installName refused");
+            if (device.supportsDynamicLibraries) {
+                MTLCompileOptions *dynValid = [MTLCompileOptions new];
+                dynValid.libraryType = MTLLibraryTypeDynamic;
+                dynValid.installName = @"@executable_path/opdDyn.metallib";
+                dynErr = nil;
+                id<MTLLibrary> goodDyn = [device newLibraryWithSource:@"#include <metal_stdlib>\n[[visible]] float4 opdDyn(float4 c){return c;}\n" options:dynValid error:&dynErr];
+                CHECK(goodDyn, "dynamic library with installName: %s", dynErr.localizedDescription.UTF8String ?: "");
+                if (goodDyn) {
+                    CHECK(goodDyn.type == MTLLibraryTypeDynamic, "dynamic library type %ld", (long)goodDyn.type);
+                    CHECK([goodDyn.installName isEqualToString:@"@executable_path/opdDyn.metallib"], "dynamic library installName");
+                }
             }
         }
         if (layer) CFRelease(layer);
