@@ -44,6 +44,43 @@ int main(int argc, char **argv) {
         d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         d.storageMode = MTLStorageModeShared;
         id<MTLTexture> target = [device newTextureWithDescriptor:d];
+        // M34: a CI-Code kernel (Photo Booth's fisheye shape) — CoreImage expands it to MSL, compiles
+        // it, and builds its program arguments from the function's reflection. The Mac's own device
+        // answers it; over the frontend it must too (the reflection selector is what CoreImage reads).
+        {
+            static const char *kCiCode =
+                "kernel vec4 opdFish(sampler image, vec2 center, float factor)\n"
+                "{\n"
+                "    float d;\n"
+                "    vec2 v, uv;\n"
+                "    v = destCoord() - center;\n"
+                "    d = length(v);\n"
+                "    uv = normalize(v);\n"
+                "    d = 0.6 * d / (1.0 - (d * d) / (factor * factor));\n"
+                "    return sample(image, samplerTransform(image, center + d * uv));\n"
+                "}\n";
+            CIImage *source = [[CIImage imageWithColor:[CIColor colorWithRed:0.2 green:0.6 blue:0.9]] imageByCroppingToRect:CGRectMake(0, 0, side, side)];
+            CIKernel *kernel = [CIKernel kernelWithString:@(kCiCode)];
+            if (!kernel) { std::printf("FAIL ci-code kernel\n"); return 1; }
+            NSArray *args = @[source, [CIVector vectorWithX:side / 2 Y:side / 2], @(side * 4.0)];
+            CIImage *out = [kernel applyWithExtent:CGRectMake(0, 0, side, side)
+                                       roiCallback:^CGRect(int rectIndex, CGRect rect) { return rect; }
+                                        arguments:args];
+            if (!out) { std::printf("FAIL ci-code apply\n"); return 1; }
+            id<MTLCommandBuffer> ciCmds = [queue commandBuffer];
+            CGColorSpaceRef ciSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            [context render:out toMTLTexture:target commandBuffer:ciCmds bounds:CGRectMake(0, 0, side, side) colorSpace:ciSpace];
+            CGColorSpaceRelease(ciSpace);
+            [ciCmds commit];
+            [ciCmds waitUntilCompleted];
+            uint8_t ciPixel[4] = {};
+            [target getBytes:ciPixel bytesPerRow:side * 4 fromRegion:MTLRegionMake2D(side / 4, side / 4, 1, 1) mipmapLevel:0];
+            const bool blue = ciPixel[0] > 150 && ciPixel[1] > 100 && ciPixel[2] < 120;
+            std::printf("%s ci-code kernel over the %s device bgra %u %u %u %u\n",
+                        blue ? "PASS" : "FAIL", getenv("NMB_SYSTEM_DEVICE") ? "system" : "frontend",
+                        ciPixel[0], ciPixel[1], ciPixel[2], ciPixel[3]);
+            if (!blue) return 1;
+        }
         // A solid colour through colour controls and a blur: a chain of stitchable kernels, then a separable blur.
         CIImage *image = [[CIImage imageWithColor:[CIColor colorWithRed:0.8 green:0.2 blue:0.1]] imageByCroppingToRect:CGRectMake(0, 0, side, side)];
         CIFilter *controls = [CIFilter filterWithName:@"CIColorControls"];

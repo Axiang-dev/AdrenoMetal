@@ -6,7 +6,7 @@ use metal2vulkan::error::Error;
 use metal2vulkan::library::{FunctionConstantValues, Library as AirLibrary};
 use metal2vulkan::metal::{FunctionType, PatchType};
 use metal2vulkan::pipeline::{FunctionDescriptor, LinkedFunction};
-use metal2vulkan::reflection::{Attribute, FunctionConstant, FunctionProperties};
+use metal2vulkan::reflection::{Attribute, FunctionConstant, FunctionProperties, FunctionReflection};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -41,6 +41,14 @@ impl Library {
         function.descriptor.constants = constants.clone();
         function.descriptor.specialized = true;
         Ok(function)
+    }
+
+    /// The function `name`'s reflection, as `-[MTLLibrary reflectionForFunctionWithName:]` answers it:
+    /// `None` where Metal answers nil (a metallib function without the reflection tag), else the
+    /// function's bindings and user annotation.
+    pub fn function_reflection(&self, name: &str) -> Result<Option<FunctionReflection>, Error> {
+        let budget = Budget::with_deadline(None);
+        self.0.function(name)?.reflection(&budget)
     }
 }
 

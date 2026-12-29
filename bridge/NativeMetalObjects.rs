@@ -1566,6 +1566,38 @@ pub extern "C" fn nmb_library_function_name(library: *const NmbLibrary, index: u
     })
 }
 
+/// The function `name`'s reflection, as `-[MTLLibrary reflectionForFunctionWithName:]` answers it:
+/// `{"bindings":[...]}`, with `"userAnnotation"` when the function carries one. A metallib function
+/// without the reflection tag answers null, as Metal answers nil.
+///
+/// # Safety
+/// `library` is a handle from `nmb_library_new`; `name` is a NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_library_reflection(library: *const NmbLibrary, name: *const c_char) -> *mut NmbReflection {
+    // A metallib function without the reflection tag answers null as a legitimate nil, not a refusal: clear the
+    // last error so the frontend's "reflection refused" log (gated on a non-empty error) never carries a stale one.
+    LAST.with(|last| last.borrow_mut().clear());
+    guard(std::ptr::null_mut(), || {
+        let library = get(library)?;
+        if name.is_null() {
+            return Err("null function name".into());
+        }
+        // SAFETY: the caller's contract.
+        let name = unsafe { CStr::from_ptr(name) }.to_str().map_err(e("function name"))?;
+        let Some(reflection) = library.0.function_reflection(name).map_err(e("function reflection"))? else {
+            return Ok(std::ptr::null_mut());
+        };
+        let mut json = String::from("{");
+        reflection_json::stage(&mut json, "bindings", reflection.bindings());
+        if let Some(annotation) = reflection.user_annotation() {
+            json.push_str(",\"userAnnotation\":");
+            reflection_json::string(&mut json, annotation);
+        }
+        json.push('}');
+        reflection_handle(json)
+    })
+}
+
 /// # Safety
 /// `name` is a C string.
 #[unsafe(no_mangle)]
@@ -2182,7 +2214,7 @@ mod reflection_json {
     use metal2vulkan::reflection::{ArrayType, Binding, PointerType, StructType, TextureReferenceType};
     use std::fmt::Write;
 
-    fn string(out: &mut String, s: &str) {
+    pub(super) fn string(out: &mut String, s: &str) {
         out.push('"');
         for c in s.chars() {
             match c {

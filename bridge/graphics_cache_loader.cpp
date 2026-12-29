@@ -31,11 +31,26 @@ static void initialize() {
 static VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical,const VkDeviceCreateInfo *info,
                                                    const VkAllocationCallbacks *allocator,VkDevice *device) {
     initialize();
-    // The qualified runtime requests Vulkan 1.2. Refuse an unexpected chain
-    // rather than duplicate a promoted feature or alter caller-owned structures.
-    for(auto p=static_cast<const VkBaseInStructure *>(info->pNext);p;p=p->pNext)
-        if(p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES ||
-           p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES)return VK_ERROR_FEATURE_NOT_PRESENT;
+    // The qualified runtime promotes cache control through its Vulkan 1.3 features struct (the
+    // floor requires it of every device): that caller-owned chain is forwarded as-is. A caller
+    // that chained Vulkan13Features with cache control disabled (or chained the standalone
+    // extension struct) cannot safely have the standalone struct prepended (VUID-VkDeviceCreateInfo-pNext-02830).
+    bool promoted=false;
+    for(auto p=static_cast<const VkBaseInStructure *>(info->pNext);p;p=p->pNext) {
+        if(p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
+            if(!reinterpret_cast<const VkPhysicalDeviceVulkan13Features *>(p)->pipelineCreationCacheControl)
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            promoted=true;
+        } else if(p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES) {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    auto real=reinterpret_cast<PFN_vkCreateDevice>(realInstance(activeInstance.load(),"vkCreateDevice"));
+    if(!real)return VK_ERROR_INITIALIZATION_FAILED;
+    if(promoted) {
+        const auto result=real(physical,info,allocator,device);if(result==VK_SUCCESS)counts[6]++;
+        return result;
+    }
     auto query=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(realInstance(activeInstance.load(),"vkGetPhysicalDeviceFeatures2"));
     if(!query)return VK_ERROR_FEATURE_NOT_PRESENT;
     VkPhysicalDevicePipelineCreationCacheControlFeatures supported={};supported.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
@@ -47,8 +62,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical,con
     if(!listed)extensions.push_back(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
     supported.pNext=const_cast<void *>(info->pNext);
     VkDeviceCreateInfo copy=*info;copy.pNext=&supported;copy.enabledExtensionCount=(uint32_t)extensions.size();copy.ppEnabledExtensionNames=extensions.data();
-    auto real=reinterpret_cast<PFN_vkCreateDevice>(realInstance(activeInstance.load(),"vkCreateDevice"));
-    if(!real)return VK_ERROR_INITIALIZATION_FAILED;
     const auto result=real(physical,&copy,allocator,device);if(result==VK_SUCCESS)counts[6]++;
     return result;
 }

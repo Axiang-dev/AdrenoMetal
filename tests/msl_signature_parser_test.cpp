@@ -277,6 +277,43 @@ static void testTypeAliases() {
     }
 }
 
+static void testCoreImageCiCodeExpansion() {
+    // CoreImage's actual expanded MSL for Photo Booth's CI-Code fisheye kernel (opdFish).
+    const char *src =
+        "namespace __ci_client_namespace__ {\n"
+        "} // __ci_client_namespace__\n"
+        "[[stitchable]] vec4 opdFish(sampler image, vec2 center, float factor, coreimage::destination _dst) {\n"
+        "  using namespace __ci_client_namespace__;\n"
+        "  return sample(image, samplerTransform(image, center));\n"
+        "}\n";
+    const M32ParsedSignature sig = m33ParseMslFunctionSignature(src, "opdFish", 5u, false);
+    EXPECT(sig.found);
+    EXPECT(sig.returnDataType == 6u);
+    EXPECT(sig.params.size() == 4u);
+    if (sig.params.size() == 4u) {
+        EXPECT(sig.params[0].name == "image");
+        EXPECT(sig.params[0].dataType == kM32DataTypeStruct);
+        EXPECT(sig.params[0].structTypeName == "coreimage::sampler");
+        EXPECT(sig.params[1].name == "center");
+        EXPECT(sig.params[1].dataType == 4u);
+        EXPECT(sig.params[2].name == "factor");
+        EXPECT(sig.params[2].dataType == 3u);
+        EXPECT(sig.params[3].name == "_dst");
+        EXPECT(sig.params[3].dataType == kM32DataTypeStruct);
+        EXPECT(sig.params[3].structTypeName == "coreimage::destination");
+    }
+    const M32ParsedSignature halfSig = m33ParseMslFunctionSignature(src, "opdFish", 5u, true);
+    EXPECT(halfSig.found);
+    EXPECT(halfSig.returnDataType == 19u);
+    EXPECT(halfSig.params.size() == 4u);
+    if (halfSig.params.size() == 4u) {
+        EXPECT(halfSig.params[0].structTypeName == "coreimage::sampler_h");
+        EXPECT(halfSig.params[1].dataType == 17u);
+        EXPECT(halfSig.params[2].dataType == 3u);
+        EXPECT(halfSig.params[3].structTypeName == "coreimage::priv::destination_h");
+    }
+}
+
 int main() {
     testSanitizer();
     testHalfColorFlag();
@@ -284,6 +321,7 @@ int main() {
     testCoreImageKernelFlavors();
     testStitchableVsFcikernelLowering();
     testTypeAliases();
+    testCoreImageCiCodeExpansion();
     if (gFailures) {
         std::fprintf(stderr, "%d failure(s)\n", gFailures);
         return 1;
