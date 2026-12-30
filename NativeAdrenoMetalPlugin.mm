@@ -40,6 +40,7 @@
 #endif
 #include "ExceptionDiag.h"
 #if TARGET_OS_OSX
+#include <crt_externs.h>
 #include "AnglePreferMetal.h"
 #include "PhotosViewFormat.h"
 #endif
@@ -517,10 +518,26 @@ static id deviceForPort(unsigned port) {
         else setenv("METAL2VULKAN_MATRIX_EMULATED", "1", 0);
         if (bootArgSet("m2v-mps-apple7=1")) setenv("METAL2VULKAN_MPS_APPLE7", "1", 1);
         else setenv("METAL2VULKAN_MPS_APPLE7", "0", 0);
-        // Phase 3 T-3.1 + M3-4B: bounded (<= 96 pending, <= 128 MiB, immediate memory-pressure flush)
-        // IOSurface import grace cache default 500 ms in render server and WebKit.GPU (m2v-hold-grace-ms=0 kill-switch preserved).
+        // Phase 3 T-3.1 + M3-4B: bounded (<= 128 pending, <= 256 MiB render server / 128 MiB client,
+        // immediate memory-pressure flush) IOSurface import grace cache: default 2500 ms in render
+        // server (retains 1 Hz menubar/clock/cursor surfaces across updates without thrash) and
+        // 500 ms in WebKit.GPU + Chromium/Electron --type=gpu-process helpers (m2v-hold-grace-ms=0 kill-switch preserved).
+        bool isChromiumGpu = false;
+#if TARGET_OS_OSX
+        if (int *argcPtr = _NSGetArgc()) {
+            if (char ***argvPtr = _NSGetArgv(); argvPtr && *argvPtr) {
+                for (int i = 1; i < *argcPtr; ++i) {
+                    if ((*argvPtr)[i] && !strcmp((*argvPtr)[i], "--type=gpu-process")) {
+                        isChromiumGpu = true;
+                        break;
+                    }
+                }
+            }
+        }
+#endif
         if (bootArgValue("m2v-hold-grace-ms=", m6Val, sizeof m6Val)) setenv("NATIVE_METAL_HOLD_GRACE_MS", m6Val, 1);
-        else if (nativeIsRenderServer() || !strcmp(getprogname(), "com.apple.WebKit.GPU")) setenv("NATIVE_METAL_HOLD_GRACE_MS", "500", 1);
+        else if (nativeIsRenderServer()) setenv("NATIVE_METAL_HOLD_GRACE_MS", "2500", 1);
+        else if (!strcmp(getprogname(), "com.apple.WebKit.GPU") || isChromiumGpu) setenv("NATIVE_METAL_HOLD_GRACE_MS", "500", 1);
         else unsetenv("NATIVE_METAL_HOLD_GRACE_MS");
         if (bootArgSet("m2v-surf-stats=1")) setenv("NATIVE_METAL_SURF_STATS", "1", 1);
         else unsetenv("NATIVE_METAL_SURF_STATS");

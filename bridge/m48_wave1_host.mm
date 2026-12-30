@@ -119,6 +119,8 @@ extern "C" void native_bridge_metal_set_surface_lock_hooks_for_test(
     kern_return_t (*unlockFn)(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *));
 extern "C" size_t native_bridge_metal_held_import_count_for_test(void);
 extern "C" void native_bridge_metal_set_held_bytes_cap_for_test(uint64_t bytes);
+extern "C" uint64_t native_bridge_metal_held_bytes_cap_for_test(void);
+extern "C" uint64_t native_bridge_metal_prune_count_for_test(void);
 extern "C" void native_bridge_metal_set_wait_sched_surface_mode_for_test(int mode);
 extern "C" void native_bridge_metal_set_hold_grace_ms(uint32_t ms);
 extern "C" void native_bridge_metal_trim_surface_imports(void);
@@ -439,6 +441,7 @@ bool nmb_binary_archive_add_compute_descriptor(NmbBinaryArchive *, const struct 
 void nmb_render_pipeline_release(NmbRenderPipeline *) {}
 NmbReflection *nmb_render_pipeline_reflection(const struct NmbRenderPipelineDescriptor *) { return nullptr; }
 NmbReflection *nmb_compute_pipeline_reflection(const struct NmbComputePipelineDescriptor *) { return nullptr; }
+NmbReflection *nmb_library_reflection(const NmbLibrary *, const char *) { return nullptr; }
 const char *nmb_reflection_json(const NmbReflection *) { return nullptr; }
 void nmb_reflection_release(NmbReflection *) {}
 NmbSampler *nmb_sampler_new(NmbDevice *, const struct NmbSamplerDescriptor *) { return nullptr; }
@@ -457,7 +460,7 @@ NmbFence *nmb_fence_new(NmbDevice *) { return nullptr; }
 void nmb_fence_release(NmbFence *) {}
 bool nmb_encoder_update_fence(NmbEncoder *, NmbFence *, uint64_t) { return true; }
 bool nmb_encoder_wait_fence(NmbEncoder *, NmbFence *, uint64_t) { return true; }
-NmbEncoder *nmb_compute_encoder_new(NmbCommandBuffer *) { return nullptr; }
+NmbEncoder *nmb_compute_encoder_new(NmbCommandBuffer *cb) { return new NmbEncoder{cb, false}; }
 NmbEncoder *nmb_compute_encoder_with_dispatch(NmbCommandBuffer *, uint64_t) { return nullptr; }
 bool nmb_encoder_use_resource(NmbEncoder *, const NmbBuffer *, const NmbTexture *, uint64_t, uint64_t) { return true; }
 bool nmb_encoder_use_heap(NmbEncoder *, const NmbCommandBuffer *, const NmbHeap *, uint64_t) { return true; }
@@ -928,12 +931,28 @@ int main() {
                     [cbH waitUntilCompleted];
                 }
 
-                // (viii) M3-4B Guardrail B1: memory pressure flush + 96-entry cap + pendingBytes cap
-                native_bridge_metal_set_hold_grace_ms(500);
+                // (viii) M3-4B + Phase 2 Guardrail B1: completion throttle + 128-entry cap + pendingBytes cap + zero-prune hit path
+                // Run the 8-CB completion throttle check FIRST with grace_ms=2500 on an empty held map
+                // BEFORE any 500 ms background timer is armed, so ASan runs are 100% deterministic.
+                native_bridge_metal_set_hold_grace_ms(2500);
                 native_bridge_metal_relieve_memory();
                 CHECK(native_bridge_metal_held_import_count_for_test() == 0, "M3-4B baseline held imports empty");
+                // Non-render-server host test defaults to 128 MiB client pending cap.
+                CHECK(native_bridge_metal_held_bytes_cap_for_test() == 128ULL * 1024ULL * 1024ULL,
+                      "Phase 2 default client pendingBytes cap is 128 MiB");
+                {
+                    const uint64_t prunesBeforeCbBurst = native_bridge_metal_prune_count_for_test();
+                    for (int i = 0; i < 8; ++i) {
+                        id<MTLCommandBuffer> cbBurst = [q commandBuffer];
+                        [cbBurst commit];
+                        [cbBurst waitUntilCompleted];
+                    }
+                    const uint64_t prunesDuringBurst = native_bridge_metal_prune_count_for_test() - prunesBeforeCbBurst;
+                    CHECK(prunesDuringBurst <= 1, "Phase 2 completion prune throttled to <=1 during 8-CB burst");
+                }
+                native_bridge_metal_set_hold_grace_ms(500);
                 @autoreleasepool {
-                    for (int i = 0; i < 100; ++i) {
+                    for (int i = 0; i < 134; ++i) {
                         IOSurfaceRef sTmp = IOSurfaceCreate((__bridge CFDictionaryRef)@{
                             (id)kIOSurfaceWidth: @16, (id)kIOSurfaceHeight: @16,
                             (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @64,
@@ -945,9 +964,21 @@ int main() {
                     }
                 }
                 native_bridge_metal_trim_surface_imports();
-                const size_t heldAfter100 = native_bridge_metal_held_import_count_for_test();
-                CHECK(heldAfter100 == 96, "M3-4B 100 idle imports capped at exactly 96");
-                // Tighten bytes cap to 4096 bytes and trigger trim: must evict down to <= 4096 B
+                const size_t heldAfter134 = native_bridge_metal_held_import_count_for_test();
+                CHECK(heldAfter134 == 128, "M3-4B 134 idle imports capped at exactly 128");
+                // Phase 2: surfaceBuffer() cache HIT must NOT trigger full-map pruneHeldImports() scan.
+                @autoreleasepool {
+                    id<MTLTexture> tHit0 = [dev newTextureWithDescriptor:sd iosurface:sp plane:0];
+                    CHECK(tHit0 != nil, "Phase 2 prime hit surface");
+                    const uint64_t prunesBeforeHits = native_bridge_metal_prune_count_for_test();
+                    for (int i = 0; i < 16; ++i) {
+                        id<MTLTexture> tHitN = [dev newTextureWithDescriptor:sd iosurface:sp plane:0];
+                        CHECK(tHitN != nil, "Phase 2 repeat hit surface");
+                    }
+                    CHECK(native_bridge_metal_prune_count_for_test() == prunesBeforeHits,
+                          "Phase 2 surfaceBuffer cache hits perform 0 full-map prunes");
+                }
+                // Tighten bytes cap to 4096 bytes and trigger explicit trim: must evict down to <= 4096 B immediately.
                 native_bridge_metal_set_held_bytes_cap_for_test(4096);
                 native_bridge_metal_trim_surface_imports();
                 CHECK(native_bridge_metal_held_import_count_for_test() <= 4, "M3-4B pendingBytes cap evicted excess idle imports");
@@ -955,6 +986,18 @@ int main() {
                 native_bridge_metal_relieve_memory();
                 CHECK(native_bridge_metal_held_import_count_for_test() == 0, "M3-4B memory pressure flushes ALL held imports");
                 native_bridge_metal_set_hold_grace_ms(0);
+                // Phase 2: supportsFamily: wait-free cache consistency across repeated queries.
+                {
+                    const MTLGPUFamily fams[] = {
+                        MTLGPUFamilyApple1, MTLGPUFamilyApple2, MTLGPUFamilyApple3,
+                        MTLGPUFamilyApple4, MTLGPUFamilyMac2, MTLGPUFamilyCommon3,
+                    };
+                    for (MTLGPUFamily f : fams) {
+                        const BOOL first = [dev supportsFamily:f];
+                        const BOOL second = [dev supportsFamily:f];
+                        CHECK(first == second, "Phase 2 supportsFamily wait-free cache matches first answer");
+                    }
+                }
 
                 CFRelease(spFail);
                 CFRelease(sp);
@@ -1073,7 +1116,62 @@ int main() {
             CHECK(dstSeed1 == dstSeed0 + 1, "render store bumps written IOSurface seed exactly once (deduped)");
             CHECK(srcSeed1 == srcSeed0, "fragment-sampled MTLTextureUsageUnknown IOSurface must NOT bump seed");
 
+            // 7a-view. Texture view derived from MTLTextureUsageUnknown IOSurface inherits usageWasUnknown:
+            //          fragment sampling must NOT bump seed; compute binding MUST bump seed; explicit ShaderWrite
+            //          at fragment stage MUST bump seed (guards PR #15 0x17 normalization vs seed coherence).
+            {
+                id<MTLTexture> srcView = [srcTex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+                CHECK(srcView != nil, "usageWasUnknown texture view");
+                const uint32_t viewSeed0 = IOSurfaceGetSeed(srcSurf);
+                {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = dstTex0;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                    [enc setFragmentTexture:srcView atIndex:0];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+                CHECK(IOSurfaceGetSeed(srcSurf) == viewSeed0,
+                      "fragment-sampled view of MTLTextureUsageUnknown IOSurface must NOT bump seed");
+                {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    CHECK(ce != nil, "computeCommandEncoder for usageWasUnknown test");
+                    [ce setTexture:srcView atIndex:0];
+                    [ce endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+                CHECK(IOSurfaceGetSeed(srcSurf) == viewSeed0 + 1,
+                      "compute-bound view of MTLTextureUsageUnknown IOSurface MUST bump seed");
+
+                auto *wrDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:16 height:16 mipmapped:NO];
+                wrDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                id<MTLTexture> wrTex = [dev newTextureWithDescriptor:wrDesc iosurface:srcSurf plane:0];
+                CHECK(wrTex != nil, "explicit ShaderWrite IOSurface texture");
+                const uint32_t wrSeed0 = IOSurfaceGetSeed(srcSurf);
+                {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    auto *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = dstTex0;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                    [enc setFragmentTexture:wrTex atIndex:0];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+                CHECK(IOSurfaceGetSeed(srcSurf) == wrSeed0 + 1,
+                      "explicit ShaderWrite IOSurface bound at fragment stage MUST bump seed");
+            }
+
             // 7b. Blit copy into dstSurf bumps dstSurf seed (and not srcSurf).
+            const uint32_t srcSeedBeforeBlit = IOSurfaceGetSeed(srcSurf);
             {
                 id<MTLCommandBuffer> cb = [q commandBuffer];
                 id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -1086,7 +1184,7 @@ int main() {
             }
             const uint32_t dstSeed2 = IOSurfaceGetSeed(dstSurf);
             CHECK(dstSeed2 == dstSeed1 + 1, "blit destination IOSurface bumps seed on completion");
-            CHECK(IOSurfaceGetSeed(srcSurf) == srcSeed0, "blit source IOSurface must NOT bump seed");
+            CHECK(IOSurfaceGetSeed(srcSurf) == srcSeedBeforeBlit, "blit source IOSurface must NOT bump seed");
 
             // 7c. Render pass with MTLStoreActionDontCare does NOT bump seed.
             {

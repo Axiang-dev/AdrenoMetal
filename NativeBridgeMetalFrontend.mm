@@ -1532,6 +1532,7 @@ static void waitForResource(id resource);
 @property(nonatomic) IOSurfaceRef surface;
 @property(nonatomic) NSUInteger surfacePlane;
 @property(nonatomic) BOOL surfaceIdRegistered;
+@property(nonatomic) BOOL usageWasUnknown;
 @property(nonatomic) NSUInteger offset,rowBytes;
 @property(nonatomic,strong) id<MTLTexture> parent;
 @property(nonatomic) NSUInteger parentRelativeLevel,parentRelativeSlice;
@@ -1617,9 +1618,20 @@ struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;uint64_t idleSinceUs;};
 static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
 static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
 // T-3.1 + M3-4B bounded grace-period cache + E2 observation counters (under gSurfaceImportLock for ring).
-static constexpr size_t kHeldImportPendingCap=96;
-static constexpr uint64_t kHeldImportPendingBytesCap=128ULL*1024ULL*1024ULL;
-static std::atomic<uint64_t> gHeldImportPendingBytesCapOverride{kHeldImportPendingBytesCap};
+// Render servers (WindowServer) hold 4-6 triple-buffered Retina swapchains (~150-250 MiB); give render
+// servers a 256 MiB / 128-entry pending ceiling while keeping non-render-server helpers at 128 MiB,
+// with 100% immediate full flush on DISPATCH_SOURCE_TYPE_MEMORYPRESSURE preserved.
+static constexpr size_t kHeldImportPendingCap=128;
+static constexpr uint64_t kHeldImportPendingBytesCapRenderServer=256ULL*1024ULL*1024ULL;
+static constexpr uint64_t kHeldImportPendingBytesCapClient=128ULL*1024ULL*1024ULL;
+static std::atomic<uint64_t> gHeldImportPendingBytesCapOverride{0};
+static std::atomic<uint64_t> gHeldImportPruneCount{0};
+static std::atomic<uint64_t> gLastCompletionPruneUs{0};
+static uint64_t heldImportPendingBytesCap() {
+ const uint64_t ov=gHeldImportPendingBytesCapOverride.load(std::memory_order_relaxed);
+ if(ov)return ov;
+ return isRenderServer()?kHeldImportPendingBytesCapRenderServer:kHeldImportPendingBytesCapClient;
+}
 static std::atomic<bool> gKernelSurfaceLockWaits{false};
 static std::atomic<uint32_t (*)(uint64_t,uint32_t)> gTurnipSetSurfaceId{nullptr};
 static kern_return_t (*gSurfaceLockFn)(IOSurfaceRef,IOSurfaceLockOptions,uint32_t *)=IOSurfaceLock;
@@ -1639,7 +1651,13 @@ extern "C" size_t native_bridge_metal_held_import_count_for_test(void) {
  return gHeldImports.size();
 }
 extern "C" void native_bridge_metal_set_held_bytes_cap_for_test(uint64_t bytes) {
- gHeldImportPendingBytesCapOverride.store(bytes?bytes:kHeldImportPendingBytesCap,std::memory_order_relaxed);
+ gHeldImportPendingBytesCapOverride.store(bytes,std::memory_order_relaxed);
+}
+extern "C" uint64_t native_bridge_metal_held_bytes_cap_for_test(void) {
+ return heldImportPendingBytesCap();
+}
+extern "C" uint64_t native_bridge_metal_prune_count_for_test(void) {
+ return gHeldImportPruneCount.load(std::memory_order_relaxed);
 }
 struct EvictedSurfaceId {uint64_t identity,address,bytes,evictedUs,seq;};
 static constexpr uint32_t kEvictedRingSize=128;
@@ -1692,12 +1710,14 @@ static void armImportGraceTimer(uint64_t graceUs) {
  });
 }
 // Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains
-// (immediately when `all` or grace==0, or after bounded grace TTL / >96 pending / >128 MiB pending caps).
+// (immediately when `all` or grace==0, or after bounded grace TTL / >128 pending / >bytesCap pending caps).
 static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+ gHeldImportPruneCount.fetch_add(1,std::memory_order_relaxed);
  const uint64_t graceUs=all?0:holdGraceUs();
  const uint64_t now=all?0:nowUs();
  size_t pending=0;
  uint64_t pendingBytes=0;
+ std::vector<std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>::iterator> idleEntries;
  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
   const bool solo=all || CFGetRetainCount(it->second.surface)<=1;
   if(!solo) {
@@ -1726,31 +1746,32 @@ static bool pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
   } else {
    ++pending;
    pendingBytes+=std::get<2>(it->first);
+   idleEntries.push_back(it);
    ++it;
   }
  }
- // Enforce hard pending-release caps (<= 96 entries and <= bytesCap, default 128 MiB): evict oldest idle entries immediately.
- const uint64_t bytesCap=gHeldImportPendingBytesCapOverride.load(std::memory_order_relaxed);
- while(!all && (pending>kHeldImportPendingCap || pendingBytes>bytesCap)) {
-  auto oldest=gHeldImports.end();
-  for(auto it=gHeldImports.begin();it!=gHeldImports.end();++it) {
-   if(it->second.idleSinceUs && (oldest==gHeldImports.end() || it->second.idleSinceUs<oldest->second.idleSinceUs))
-    oldest=it;
-  }
-  if(oldest==gHeldImports.end())break;
-  if(surfStatsEnabled()) {
-   const uint64_t id=std::get<0>(oldest->first);
-   if(id) {
-    const uint64_t seq=++gEvictedSeq;
-    gEvictedRing[(seq-1)&(kEvictedRingSize-1)]={id,std::get<1>(oldest->first),std::get<2>(oldest->first),now,seq};
-    gSurfaceIdEvicted.fetch_add(1,std::memory_order_relaxed);
+ // Enforce hard pending-release caps (<= 128 entries and <= bytesCap): evict oldest idle entries in O(N log N).
+ const uint64_t bytesCap=heldImportPendingBytesCap();
+ if(!all && (pending>kHeldImportPendingCap || pendingBytes>bytesCap) && !idleEntries.empty()) {
+  std::sort(idleEntries.begin(),idleEntries.end(),[](const auto &a,const auto &b) {
+   return a->second.idleSinceUs<b->second.idleSinceUs;
+  });
+  for(auto oldest:idleEntries) {
+   if(pending<=kHeldImportPendingCap && pendingBytes<=bytesCap)break;
+   if(surfStatsEnabled()) {
+    const uint64_t id=std::get<0>(oldest->first);
+    if(id) {
+     const uint64_t seq=++gEvictedSeq;
+     gEvictedRing[(seq-1)&(kEvictedRingSize-1)]={id,std::get<1>(oldest->first),std::get<2>(oldest->first),now,seq};
+     gSurfaceIdEvicted.fetch_add(1,std::memory_order_relaxed);
+    }
    }
+   const uint64_t evictedBytes=std::get<2>(oldest->first);
+   gone.push_back(oldest->second.buffer);
+   gHeldImports.erase(oldest);
+   --pending;
+   pendingBytes=pendingBytes>evictedBytes?pendingBytes-evictedBytes:0;
   }
-  const uint64_t evictedBytes=std::get<2>(oldest->first);
-  gone.push_back(oldest->second.buffer);
-  gHeldImports.erase(oldest);
-  --pending;
-  pendingBytes=pendingBytes>evictedBytes?pendingBytes-evictedBytes:0;
  }
  return !all && graceUs>0 && pending>0;
 }
@@ -1760,6 +1781,25 @@ static void trimHeldImports(bool all) {
  {std::lock_guard<std::mutex> lock(gSurfaceImportLock);hasPending=pruneHeldImports(all,gone);}
  gone.clear();   // the imports' last frontend references go here, outside the lock
  if(hasPending)armImportGraceTimer(holdGraceUs());
+}
+static void trimHeldImportsOnCompletion() {
+ const uint64_t graceUs=holdGraceUs();
+ if(graceUs==0) {
+  trimHeldImports(false);
+  return;
+ }
+ const uint64_t intervalUs=std::min<uint64_t>(graceUs/4,100000ULL);
+ const uint64_t now=nowUs();
+ uint64_t last=gLastCompletionPruneUs.load(std::memory_order_relaxed);
+ if(now>=last && (now-last)<intervalUs) {
+  armImportGraceTimer(graceUs);
+  return;
+ }
+ if(!gLastCompletionPruneUs.compare_exchange_strong(last,now,std::memory_order_relaxed)) {
+  armImportGraceTimer(graceUs);
+  return;
+ }
+ trimHeldImports(false);
 }
 extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false);}
 // The system's memory pressure events this process got, for the telemetry's PE row: [0] warnings, [1] critical ones, [2] the blocks
@@ -1804,6 +1844,7 @@ static uint64_t trimTurnipBoCache(uint64_t maxAgeS) {
  return cacheTrim ? cacheTrim(maxAgeS) : 0;
 }
 extern "C" uint64_t native_bridge_metal_relieve_memory(void) {
+ gLastCompletionPruneUs.store(0,std::memory_order_relaxed);
  trimHeldImports(true);
  const uint64_t discarded=native_bridge_metal_purge(0,0);
  const size_t released=gDevice ? nmb_device_release_kept_memory(gDevice) : 0;
@@ -1862,6 +1903,11 @@ static bool holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffe
  gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface,0};
  return hasPending;
 }
+// Fast path for surfaceBuffer() cache HIT: entry is actively in use right now, so refresh its active
+// marker without scanning the full gHeldImports map or calling CFGetRetainCount() on every hit.
+static void touchHeldImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer) {
+ gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface,0};
+}
 static uint32_t surfaceSeed(const void *context);
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
@@ -1879,7 +1925,7 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
  if(buffer){
   gSurfaceImportHits.fetch_add(1,std::memory_order_relaxed);
-  if(key)hasPending=holdImport(value.identity,value.address,value.bytes,buffer,gone);
+  if(key)touchHeldImport(value.identity,value.address,value.bytes,buffer);
   if(isRenderServer() && surfStatsEnabled()) {
    const uint64_t now=nowUs();
    uint64_t last=gSurfaceReuseLastLogUs.load(std::memory_order_relaxed);
@@ -2187,7 +2233,7 @@ NB_RESOURCE_SPI
  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
- if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.surfaceIdRegistered=_surfaceIdRegistered;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
+ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;view.surfaceIdRegistered=_surfaceIdRegistered;view.usageWasUnknown=_usageWasUnknown;view.hasSurfaceSeed=_hasSurfaceSeed;view.lastSurfaceSeed=_lastSurfaceSeed;[view countUse];}
  return (id<MTLTexture>)view;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
@@ -4207,9 +4253,9 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   NBTexture *nt=(NBTexture *)texture;
   tHandle=nt.handle;
   [_commandBuffer own:texture];
-  if(texture.usage&(MTLTextureUsageShaderWrite|MTLTextureUsageShaderAtomic))
+  if(!nt.usageWasUnknown && (texture.usage&(MTLTextureUsageShaderWrite|MTLTextureUsageShaderAtomic)))
    [_commandBuffer noteSurfaceWrite:nt bumpSeed:YES];
-  else if(texture.usage==MTLTextureUsageUnknown)
+  else if(nt.usageWasUnknown || texture.usage==MTLTextureUsageUnknown)
    [_commandBuffer noteSurfaceWrite:nt bumpSeed:(stage==0)];
   if(IOSurfaceRef surf=nt.surface) {
    [_commandBuffer.surfaces addObject:texture];
@@ -5312,7 +5358,7 @@ static char kUserDictionaryKey;
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
  if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
- if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());if(!encodeThreadEnabled())renderWorkers().adopt(pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
+ if(self){traceNumber=++gFrameNumber;createdUs=nowUs();if(traceWanted()){createCpu=threadCpuUs();createTid=threadIdLow();}earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());if(!encodeThreadEnabled())renderWorkers().adopt(pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
  if(self && cpuProfOn()) {
   _cpuProf.active=true;
   _cpuProf.callerStartNs=cpuProfNowNs();
@@ -5822,7 +5868,7 @@ static char kUserDictionaryKey;
  self.wallpaperOutput=nil;
  @synchronized(gInFlight){[gInFlight removeObject:self];}
  // Surfaces this command buffer kept alive may now have no other owner: their held imports go.
- trimHeldImports(false);
+ trimHeldImportsOnCompletion();
  frontStage(traceNumber,self.commitIndex,11);
  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
@@ -5893,7 +5939,7 @@ static char kUserDictionaryKey;
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
  self.committedUs=nowUs();
- commitCpu=threadCpuUs();commitTid=threadIdLow();
+ if(traceWanted()){commitCpu=threadCpuUs();commitTid=threadIdLow();}
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
@@ -6002,9 +6048,10 @@ static char kUserDictionaryKey;
   gWaitTimeouts++;
   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
  }
- const uint32_t cpuStart=threadCpuUs();
+ const bool tracing=traceWanted();
+ const uint32_t cpuStart=tracing?threadCpuUs():0;
  dispatch_group_wait(_handlers,DISPATCH_TIME_FOREVER);
- {
+ if(tracing) {
   TraceRec rec={};rec.type=2;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -6018,7 +6065,8 @@ static char kUserDictionaryKey;
  if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
- const uint32_t cpuStart=threadCpuUs();
+ const bool tracing=traceWanted();
+ const uint32_t cpuStart=tracing?threadCpuUs():0;
  dispatch_group_wait(_schedulingHandlers,DISPATCH_TIME_FOREVER);
  const int wsMode=waitSchedSurfaceMode();
  if(!self.failedLocally && wsMode!=0 && !isRenderServer() && self.nativePresentation) {
@@ -6039,7 +6087,7 @@ static char kUserDictionaryKey;
     [self bumpWrittenSurfaceSeeds:YES];
   }
  }
- {
+ if(tracing) {
   TraceRec rec={};rec.type=3;rec.t0=began;rec.t1=nowUs();rec.tid=threadIdLow();rec.a=(uint32_t)(uintptr_t)__builtin_return_address(0);
   rec.cpu0=cpuStart;rec.cpu1=threadCpuUs();traceNote(rec.tid);tracePush(rec);
  }
@@ -7466,7 +7514,7 @@ static void fillBaseLimits(id device);
   if(d.width==3048 && d.height==2032 && (d.pixelFormat==MTLPixelFormatBGRA8Unorm || d.pixelFormat==MTLPixelFormatBGRA8Unorm_sRGB))
    gFullScreenBgraStride.store(row,std::memory_order_relaxed);
  }
- gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;texture.surfaceIdRegistered=buffer.surfaceIdRegistered;
+ gSurfaceTextures++;texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;texture.surfaceIdRegistered=buffer.surfaceIdRegistered;texture.usageWasUnknown=(d.usage==MTLTextureUsageUnknown);
  {
   const uint32_t seed=IOSurfaceGetSeed(surface);
   texture.lastSurfaceSeed=seed;texture.hasSurfaceSeed=YES;
@@ -7969,6 +8017,17 @@ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
   }
   if(tag==2u)return NO;
   if(tag==3u && family>=1004 && family<=1007 && mpsApple7Enabled())return YES;
+ }
+ if(!gNoAnswerCache && (uint64_t)family < (1ULL << 62)) {
+  // Wait-free 32-slot direct-mapped cache for (family -> BOOL), avoiding askAnswer's mutex +
+  // nested std::unordered_map lookups on every MTLPixelFormatGetInfoForDevice call.
+  static std::atomic<uint64_t> sFamilyCache[32];
+  const unsigned fslot=(unsigned)(((uint64_t)family ^ ((uint64_t)family >> 5) ^ ((uint64_t)family >> 10)) & 31u);
+  const uint64_t entry=sFamilyCache[fslot].load(std::memory_order_relaxed);
+  if(entry && (entry >> 2)==(uint64_t)family) return (entry & 2u)!=0 ? YES : NO;
+  const BOOL ans=gFamilyAnswer(self,_cmd,family);
+  sFamilyCache[fslot].store(((uint64_t)family << 2) | (ans ? 3u : 1u), std::memory_order_relaxed);
+  return ans;
  }
  return gFamilyAnswer(self,_cmd,family);
 }
